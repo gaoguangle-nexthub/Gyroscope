@@ -2,3 +2,7 @@ build
 mx.scratch
 .vs/
 !.settings
+
+# Local tool state and temporary generated files
+.taste-skill/
+tmp/

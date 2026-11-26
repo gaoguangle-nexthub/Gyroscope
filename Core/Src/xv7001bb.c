@@ -359,6 +359,45 @@ static void xv_process_bias_sample(int32_t raw_rate)
   }
 }
 
+static xv_status_t xv_restart_dsp(uint8_t current_state)
+{
+  uint8_t status_register;
+  xv_status_t status;
+
+  /*
+   * DSP parameters become active after a DSP reset. Sleep-out performs that
+   * reset while preserving the user command registers.
+   */
+  if (current_state == XV7001BB_STATUS_SLEEP_OUT)
+  {
+    status = XV7001bb_SendCommand(XV7001BB_REG_STANDBY);
+    if (status != XV_OK)
+    {
+      return status;
+    }
+    HAL_Delay(XV7001BB_DSP_RESTART_WAIT_MS);
+  }
+
+  status = XV7001bb_SendCommand(XV7001BB_REG_SLEEP_OUT);
+  if (status != XV_OK)
+  {
+    return status;
+  }
+  HAL_Delay(XV7001BB_DSP_RESTART_WAIT_MS);
+
+  status = XV7001bb_ReadStatus(&status_register);
+  if (status != XV_OK)
+  {
+    return status;
+  }
+  if ((status_register & XV7001BB_STATUS_STATE_MASK) !=
+      XV7001BB_STATUS_SLEEP_OUT)
+  {
+    return XV_ERR_NOT_READY;
+  }
+  return XV_OK;
+}
+
 //寄存器地址, 要写入的值
 xv_status_t XV7001bb_WriteData(uint8_t reg, uint8_t value)
 {
@@ -610,6 +649,7 @@ xv_status_t XV7001bb_ConvertRateToAngle(int32_t raw_rate,
   int32_t delta_microdeg;
   int64_t rate_time_product;
   int32_t corrected_raw_rate;
+  int32_t integration_raw_rate;
 
   if (angle_deg == NULL)
   {
@@ -633,6 +673,13 @@ xv_status_t XV7001bb_ConvertRateToAngle(int32_t raw_rate,
   g_xv7001bb_debug.corrected_raw_rate = corrected_raw_rate;
   g_xv7001bb_debug.rate_dps =
       (float)corrected_raw_rate * XV7001BB_RATE_DPS_PER_LSB;
+
+  integration_raw_rate = corrected_raw_rate;
+  if ((integration_raw_rate >= -XV7001BB_ZERO_RATE_DEADBAND_RAW) &&
+      (integration_raw_rate <= XV7001BB_ZERO_RATE_DEADBAND_RAW))
+  {
+    integration_raw_rate = 0;
+  }
 
   if (!s_angle_time_valid)
   {
@@ -677,7 +724,7 @@ xv_status_t XV7001bb_ConvertRateToAngle(int32_t raw_rate,
      * near full scale, so keep the product in 64 bits before scaling.
      */
     rate_time_product =
-        (int64_t)corrected_raw_rate * (int64_t)dt_us;
+        (int64_t)integration_raw_rate * (int64_t)dt_us;
     delta_microdeg =
         (int32_t)(rate_time_product / XV7001BB_RATE_RAW_CODES_PER_DPS);
     s_angle_microdeg += delta_microdeg;
@@ -730,6 +777,9 @@ xv_status_t XV7001bb_Init(void)
   uint8_t status_register;
   uint8_t control_default;
   uint8_t output_default;
+  uint8_t hpf_default;
+  uint8_t hpf_value;
+  uint8_t hpf_disabled;
   uint8_t filter_default;
   uint8_t readback;
   xv_status_t status;
@@ -749,6 +799,9 @@ xv_status_t XV7001bb_Init(void)
   g_xv7001bb_debug.sample_dt_min_us = 0U;
   g_xv7001bb_debug.sample_dt_max_us = 0U;
   g_xv7001bb_debug.corrected_raw_rate = 0;
+  g_xv7001bb_debug.reg_hpf_default = 0U;
+  g_xv7001bb_debug.reg_hpf_value = 0U;
+  g_xv7001bb_debug.dsp_restart_ok = 0U;
   g_xv7001bb_debug.init_calls++;
 
   if (!xv_spi_ready())
@@ -787,6 +840,14 @@ xv_status_t XV7001bb_Init(void)
     return status;
   }
   g_xv7001bb_debug.reg_output_default = output_default;
+
+  status = XV7001bb_ReadReg(XV7001BB_REG_DSP_CTL1, &hpf_default);
+  if (status != XV_OK)
+  {
+    g_xv7001bb_debug.init_status = (uint32_t)status;
+    return status;
+  }
+  g_xv7001bb_debug.reg_hpf_default = hpf_default;
 
   status = XV7001bb_ReadReg(XV7001BB_REG_DSP_CTL2, &filter_default);
   if (status != XV_OK)
@@ -827,21 +888,71 @@ xv_status_t XV7001bb_Init(void)
   }
   g_xv7001bb_debug.reg_output_value = readback;
 
-  /* 2nd-order LPF at 35 Hz for the 100 Hz application sampling cadence. */
-  status = XV7001bb_WriteData(XV7001BB_REG_DSP_CTL2, 0x01U);
+  /*
+   * Keep the first-order HPF disabled for angle integration. Only the
+   * EnableHpf bit is cleared so reserved register bits keep their values.
+   */
+  hpf_disabled = (uint8_t)(hpf_default & ~XV7001BB_DSP_HPF_ENABLE_BIT);
+  status = XV7001bb_WriteData(XV7001BB_REG_DSP_CTL1, hpf_disabled);
+  if (status != XV_OK)
+  {
+    g_xv7001bb_debug.init_status = (uint32_t)status;
+    return status;
+  }
+  status = XV7001bb_ReadReg(XV7001BB_REG_DSP_CTL1, &hpf_value);
+  if ((status != XV_OK) ||
+      ((hpf_value & XV7001BB_DSP_HPF_ENABLE_BIT) != 0U))
+  {
+    g_xv7001bb_debug.init_status =
+        (uint32_t)((status == XV_OK) ? XV_ERR_IO : status);
+    return (status == XV_OK) ? XV_ERR_IO : status;
+  }
+  g_xv7001bb_debug.reg_hpf_value = hpf_value;
+
+  /* Enable the 2nd-order 10 Hz digital LPF at the 100 Hz sampling cadence. */
+  status = XV7001bb_WriteData(XV7001BB_REG_DSP_CTL2,
+                              XV7001BB_DSP_LPF_2ND_10HZ);
   if (status != XV_OK)
   {
     g_xv7001bb_debug.init_status = (uint32_t)status;
     return status;
   }
   status = XV7001bb_ReadReg(XV7001BB_REG_DSP_CTL2, &readback);
-  if ((status != XV_OK) || (readback != 0x01U))
+  if ((status != XV_OK) || (readback != XV7001BB_DSP_LPF_2ND_10HZ))
   {
     g_xv7001bb_debug.init_status =
         (uint32_t)((status == XV_OK) ? XV_ERR_IO : status);
     return (status == XV_OK) ? XV_ERR_IO : status;
   }
   g_xv7001bb_debug.reg_filter_value = readback;
+
+  status = xv_restart_dsp((uint8_t)(status_register &
+                                    XV7001BB_STATUS_STATE_MASK));
+  if (status != XV_OK)
+  {
+    g_xv7001bb_debug.init_status = (uint32_t)status;
+    return status;
+  }
+
+  /* Recheck the configuration after the DSP has reloaded it. */
+  status = XV7001bb_ReadReg(XV7001BB_REG_DSP_CTL1, &hpf_value);
+  if ((status != XV_OK) ||
+      ((hpf_value & XV7001BB_DSP_HPF_ENABLE_BIT) != 0U))
+  {
+    g_xv7001bb_debug.init_status =
+        (uint32_t)((status == XV_OK) ? XV_ERR_IO : status);
+    return (status == XV_OK) ? XV_ERR_IO : status;
+  }
+  status = XV7001bb_ReadReg(XV7001BB_REG_DSP_CTL2, &readback);
+  if ((status != XV_OK) || (readback != XV7001BB_DSP_LPF_2ND_10HZ))
+  {
+    g_xv7001bb_debug.init_status =
+        (uint32_t)((status == XV_OK) ? XV_ERR_IO : status);
+    return (status == XV_OK) ? XV_ERR_IO : status;
+  }
+  g_xv7001bb_debug.reg_hpf_value = hpf_value;
+  g_xv7001bb_debug.reg_filter_value = readback;
+  g_xv7001bb_debug.dsp_restart_ok = 1U;
 
   s_initialized = 1U;
   g_xv7001bb_debug.initialized = 1U;

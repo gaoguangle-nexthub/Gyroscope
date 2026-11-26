@@ -36,11 +36,16 @@ extern "C" {
 #define XV7001BB_STATUS_SLEEP          0x00U
 #define XV7001BB_STATUS_SLEEP_OUT      0x01U
 
+/* DSP configuration used by this application. */
+#define XV7001BB_DSP_HPF_ENABLE_BIT    0x02U
+#define XV7001BB_DSP_LPF_2ND_10HZ      0x00U
+#define XV7001BB_DSP_RESTART_WAIT_MS   1U
+
 /* The board powers VDDM and VDDI together. Wait at least 200 ms before Init. */
 #define XV7001BB_POWER_UP_WAIT_MS      200U
 
 /*
- * 24-bit rate output with a 2nd-order 35 Hz LPF. The measured effective
+ * 24-bit rate output with a 2nd-order 10 Hz LPF. The measured effective
  * scale is 17920 LSB/(deg/s), equivalent to 70 LSB/(deg/s) in 16-bit form.
  */
 #define XV7001BB_RATE_RAW_CODES_PER_DPS 17920
@@ -49,13 +54,21 @@ extern "C" {
 #define XV7001BB_ANGLE_DEG_PER_UDEG     0.000001f
 
 /*
- * The sensor has a rated range of +/-100 deg/s. Accept every signed 24-bit
- * rate code, then clamp over-range readings to the rated full scale so that
- * angle integration continues at the maximum measurable rate.
+ * The sensor's rated range is +/-100 deg/s. This application uses the
+ * signed-rate headroom up to +/-110 deg/s for angle integration, while the
+ * 100 to 110 deg/s interval remains outside the datasheet's rated range.
  */
 #define XV7001BB_RATE_RAW_LIMIT         8388608
-#define XV7001BB_RATE_RAW_SATURATION    (XV7001BB_RATE_RAW_CODES_PER_DPS * 100)
+#define XV7001BB_RATE_DPS_SATURATION    110
+#define XV7001BB_RATE_RAW_SATURATION    \
+  (XV7001BB_RATE_RAW_CODES_PER_DPS * XV7001BB_RATE_DPS_SATURATION)
 #define XV7001BB_MAX_INTEGRATION_DT_US  50000U
+
+/*
+ * Ignore residual zero-rate motion at or below 0.005 deg/s when integrating.
+ * The raw corrected rate is still reported in telemetry for diagnostics.
+ */
+#define XV7001BB_ZERO_RATE_DEADBAND_RAW 90
 
 /*
  * XV7001BB has no usable hardware zero-rate calibration command. Collect
@@ -131,8 +144,11 @@ typedef struct
   uint8_t reg_control_value;
   uint8_t reg_output_default;
   uint8_t reg_output_value;
+  uint8_t reg_hpf_default;
+  uint8_t reg_hpf_value;
   uint8_t reg_filter_default;
   uint8_t reg_filter_value;
+  uint8_t dsp_restart_ok;
   uint8_t initialized;
   uint8_t angle_time_valid;
   uint8_t bias_state;
@@ -173,7 +189,11 @@ xv_status_t XV7001bb_ReadRate(float *rate_dps);
   * @param sample_time_us Monotonic 1 MHz-based timestamp in microseconds.
   * @param angle_deg Output angle wrapped to [-180, 180).
   * @note The calibrated zero-rate bias is subtracted before integration.
-  *       Rates beyond the rated +/-100 deg/s range are clamped to full scale.
+  *       Corrected rates within the small zero-rate deadband are integrated
+  *       as zero while the unmodified corrected rate remains available for
+  *       diagnostics.
+  *       Rates beyond the application +/-110 deg/s range are clamped to
+  *       full scale.
   *       No valid angle is produced before calibration succeeds.
   */
 xv_status_t XV7001bb_ConvertRateToAngle(int32_t raw_rate,
