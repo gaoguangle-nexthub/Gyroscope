@@ -65,10 +65,10 @@ extern "C" {
 #define XV7001BB_MAX_INTEGRATION_DT_US  50000U
 
 /*
- * Ignore residual zero-rate motion at or below 0.005 deg/s when integrating.
+ * Ignore residual zero-rate motion at or below 0.0212054 deg/s when integrating.
  * The raw corrected rate is still reported in telemetry for diagnostics.
  */
-#define XV7001BB_ZERO_RATE_DEADBAND_RAW 90
+#define XV7001BB_ZERO_RATE_DEADBAND_RAW 380
 
 /*
  * XV7001BB has no usable hardware zero-rate calibration command. Collect
