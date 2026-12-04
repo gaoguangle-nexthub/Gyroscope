@@ -19,10 +19,14 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "can.h"
+#include "motor_control.h"
+
+#include "FreeRTOS.h"
+#include "task.h"
 
 /* USER CODE BEGIN 0 */
 
-static bool can_started = false;
+static volatile bool can_started = false;
 static volatile bool gyro_zero_requested = false;
 volatile CAN_DebugInfo_t g_can_debug;
 
@@ -199,9 +203,46 @@ HAL_StatusTypeDef CAN_AppInit(void)
   return HAL_OK;
 }
 
-HAL_StatusTypeDef CAN_SendStandard(uint16_t standard_id,
-                                   const uint8_t *data,
-                                   uint8_t length)
+HAL_StatusTypeDef CAN_RecoverBus(void)
+{
+  HAL_CAN_StateTypeDef state;
+
+  if (!can_started)
+  {
+    return CAN_AppInit();
+  }
+
+  (void)HAL_CAN_AbortTxRequest(
+      &hcan,
+      CAN_TX_MAILBOX0 | CAN_TX_MAILBOX1 | CAN_TX_MAILBOX2);
+  state = HAL_CAN_GetState(&hcan);
+  if (state == HAL_CAN_STATE_LISTENING)
+  {
+    if ((HAL_CAN_Stop(&hcan) == HAL_OK) &&
+        (HAL_CAN_Start(&hcan) == HAL_OK))
+    {
+      g_can_debug.init_status = (uint32_t)HAL_OK;
+      g_can_debug.can_state = (uint32_t)HAL_CAN_GetState(&hcan);
+      g_can_debug.last_hal_error = HAL_CAN_GetError(&hcan);
+      return HAL_OK;
+    }
+  }
+
+  can_started = false;
+  (void)HAL_CAN_DeInit(&hcan);
+  MX_CAN_Init();
+  return CAN_AppInit();
+}
+
+bool CAN_IsReady(void)
+{
+  return can_started;
+}
+
+static HAL_StatusTypeDef can_send_standard_unlocked(
+    uint16_t standard_id,
+    const uint8_t *data,
+    uint8_t length)
 {
   CAN_TxHeaderTypeDef tx_header = {0};
   HAL_CAN_StateTypeDef can_state;
@@ -274,6 +315,22 @@ HAL_StatusTypeDef CAN_SendStandard(uint16_t standard_id,
     g_can_debug.send_error_count++;
   }
 
+  return status;
+}
+
+HAL_StatusTypeDef CAN_SendStandard(uint16_t standard_id,
+                                   const uint8_t *data,
+                                   uint8_t length)
+{
+  HAL_StatusTypeDef status;
+
+  /*
+   * Telemetry and motion control share CAN1. STM32F1 HAL mailbox selection
+   * is not protected internally, so serialize the complete send operation.
+   */
+  taskENTER_CRITICAL();
+  status = can_send_standard_unlocked(standard_id, data, length);
+  taskEXIT_CRITICAL();
   return status;
 }
 
@@ -386,6 +443,8 @@ void CAN_ReceiveTask(void)
     }
 
     g_can_last_rx_data = g_can_last_rx_payload[0];
+
+    MotorControl_OnCanFrame(&frame);
 
     if ((!frame.extended) &&
         (!frame.remote) &&

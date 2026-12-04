@@ -52,7 +52,44 @@
             }
         },
         {
-            "label": "Gyroscope: Build, Flash and Verify (DAPLink)",
+            "label": "Gyroscope: Build, Flash and Run Once (DAPLink)",
+            "type": "process",
+            "command": "C:/Users/GaoGuangLe/AppData/Local/Programs/openocd-xpack/0.12.0-7/xpack-openocd-0.12.0-7/bin/openocd.exe",
+            "args": [
+                "-f",
+                "interface/cmsis-dap.cfg",
+                "-c",
+                "transport select swd",
+                "-c",
+                "adapter speed 1000",
+                "-f",
+                "target/stm32f1x.cfg",
+                "-c",
+                "set GYRO_ELF {${workspaceFolder}/build/Debug/Gyroscope.elf}",
+                "-c",
+                "source {${workspaceFolder}/tools/flash_run_once.tcl}",
+                "-c",
+                "gyro_flash_run_once",
+                "-c",
+                "exit"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "dependsOn": "Gyroscope: Build",
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            },
+            "problemMatcher": [],
+            "presentation": {
+                "reveal": "always",
+                "panel": "dedicated",
+                "clear": true
+            }
+        },
+        {
+            "label": "Gyroscope: Build, Flash and Verify without Run (DAPLink)",
             "type": "process",
             "command": "C:/Users/GaoGuangLe/AppData/Local/Programs/openocd-xpack/0.12.0-7/xpack-openocd-0.12.0-7/bin/openocd.exe",
             "args": [
@@ -71,10 +108,7 @@
                 "cwd": "${workspaceFolder}"
             },
             "dependsOn": "Gyroscope: Build",
-            "group": {
-                "kind": "build",
-                "isDefault": true
-            },
+            "group": "build",
             "problemMatcher": [],
             "presentation": {
                 "reveal": "always",

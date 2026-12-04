@@ -117,6 +117,14 @@ extern volatile uint32_t g_can_last_rx_tick;
 HAL_StatusTypeDef CAN_AppInit(void);
 
 /**
+ * @brief Restart CAN1 after a bus-off or unrecoverable HAL error state.
+ */
+HAL_StatusTypeDef CAN_RecoverBus(void);
+
+/** @brief Report whether CAN_AppInit() has completed successfully. */
+bool CAN_IsReady(void);
+
+/**
  * @brief 发送一个标准 CAN 数据帧。
  * @param standard_id 11 位标准标识符。
  * @param data 数据缓冲区，长度为 0 时可为 NULL。

@@ -22,6 +22,8 @@
 #include "can.h"
 #include "spi.h"
 #include "gpio.h"
+#include "flash_run_marker.h"
+#include "motor_control.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -93,6 +95,8 @@ int main(void)
   MX_SPI2_Init();
   MX_CAN_Init();
   /* USER CODE BEGIN 2 */
+
+  MotorControl_Init(FlashRunMarker_Consume());
 
   /* USER CODE END 2 */
 

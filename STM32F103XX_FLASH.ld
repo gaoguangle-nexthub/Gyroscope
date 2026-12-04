@@ -222,6 +222,17 @@ SECTIONS
   } >RAM
   PROVIDE( __non_tls_bss_start = ADDR(.bss) );
 
+  /*
+   * One-shot run request written by OpenOCD after reset-halt.  This section
+   * must not be cleared by the C startup code.
+   */
+  .noinit (NOLOAD) : ALIGN(4)
+  {
+    *(.noinit)
+    *(.noinit.*)
+    . = ALIGN(4);
+  } >RAM
+
   PROVIDE( __bss_start = __tbss_start );
   PROVIDE( __bss_size = __bss_end - __bss_start );
 

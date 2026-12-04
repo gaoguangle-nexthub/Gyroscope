@@ -27,6 +27,7 @@
 /* USER CODE BEGIN Includes */
 
 #include "can.h"
+#include "motor_control.h"
 #include "xv7001bb.h"
 
 /* USER CODE END Includes */
@@ -57,6 +58,7 @@
 
 osThreadId task_can_txHandle;
 osThreadId task_can_rxHandle;
+osThreadId task_motor_controlHandle;
 
 /*
  * task_main 写入、task_can_tx 读取的遥测快照。
@@ -139,7 +141,21 @@ void MX_FREERTOS_Init(void) {
   osThreadDef(task_can_rx, task_can_rx, osPriorityNormal, 0, 256);
   task_can_rxHandle = osThreadCreate(osThread(task_can_rx), NULL);
 
-  if ((task_can_txHandle == NULL) || (task_can_rxHandle == NULL))
+  /*
+   * The task remains alive for READY/DONE/ERROR indication. It only commands
+   * motion when MotorControl_Init() received a consumed one-shot marker.
+   */
+  osThreadDef(task_motor_control,
+              task_motor_control,
+              osPriorityAboveNormal,
+              0,
+              384);
+  task_motor_controlHandle =
+      osThreadCreate(osThread(task_motor_control), NULL);
+
+  if ((task_can_txHandle == NULL) ||
+      (task_can_rxHandle == NULL) ||
+      (task_motor_controlHandle == NULL))
   {
     Error_Handler();
   }
@@ -267,6 +283,7 @@ void task_can_rx(void const * argument)
   for (;;)
   {
     CAN_ReceiveTask();
+    MotorControl_Service();
     vTaskDelayUntil(&next_wake, pdMS_TO_TICKS(CAN_RX_POLL_PERIOD_MS));
   }
 }
