@@ -75,6 +75,49 @@ internal static class SelfTest
             "加速度设置编码",
             failures);
 
+        Expect(
+            GripperMotion.TargetPositionUnits(80.0) == 8000,
+            "钩爪 80 mm 行程换算",
+            failures);
+
+        Expect(
+            GripperMotion.PartialRetractTravelMillimeters == 40.0 &&
+            GripperMotion.TargetPositionUnits(
+                GripperMotion.PartialRetractTravelMillimeters) == 4000,
+            "钩爪收回45°恢复为 4 cm 行程",
+            failures);
+
+        Expect(
+            GripperMotion.CanAdvanceToNextState(
+                targetReached: true,
+                selfMoved: true,
+                allowPhysicalStop: false) &&
+            GripperMotion.CanAdvanceToNextState(
+                targetReached: false,
+                selfMoved: true,
+                allowPhysicalStop: true) &&
+            !GripperMotion.CanAdvanceToNextState(
+                targetReached: false,
+                selfMoved: true,
+                allowPhysicalStop: false) &&
+            !GripperMotion.CanAdvanceToNextState(
+                targetReached: false,
+                selfMoved: false,
+                allowPhysicalStop: true),
+            "钩爪到位策略可区分完整到位与机械受阻后继续",
+            failures);
+
+        Expect(
+            !QuickTaskPickupPosition.TryGetDeliveryTarget(
+                null,
+                out _) &&
+            QuickTaskPickupPosition.TryGetDeliveryTarget(
+                -1250,
+                out var pickupDeliveryTarget) &&
+            pickupDeliveryTarget == -1250,
+            "送货复用取货时记录的原始编码坐标",
+            failures);
+
         var torqueFrame = MotorProtocol.BuildTorqueConfiguration(1, 15);
         Expect(
             torqueFrame.Id == MotorProtocol.InitializeMotorId &&
@@ -220,7 +263,6 @@ internal static class SelfTest
                 10.0) < 0.001,
             "传送带按标定比例生成精确相对目标与 TOF 停止提前量",
             failures);
-
         var tofConfiguration = Tof8Protocol.BuildConfiguration(
             0x25,
             roiStart: 0x11,
@@ -496,9 +538,42 @@ internal static class SelfTest
             completionController.DisposeAsync().AsTask().GetAwaiter().GetResult();
         }
 
+        var rightConveyorSn = "17050407F5AE00";
+        var movingArmSn = "18031C07E3FD00";
+        var leftConveyorSn = "17050A0752B800";
+        var roleBindings = new Dictionary<int, string>
+        {
+            [ActuatorRoleBindings.RightConveyorRole] = rightConveyorSn,
+            [ActuatorRoleBindings.MovingArmRole] = movingArmSn,
+            [ActuatorRoleBindings.LeftConveyorRole] = leftConveyorSn
+        };
+        var scannedSerialNumbers = new[]
+        {
+            Convert.FromHexString(leftConveyorSn),
+            Convert.FromHexString("AABBCCDDEEFF00"),
+            Convert.FromHexString(rightConveyorSn),
+            Convert.FromHexString(movingArmSn)
+        };
+        var roleAssignments = ActuatorRoleBindings.ResolveAssignments(
+            scannedSerialNumbers,
+            roleBindings);
+        Expect(
+            roleAssignments.Count == 3 &&
+            Convert.ToHexString(
+                roleAssignments[ActuatorRoleBindings.RightConveyorRole]) ==
+                rightConveyorSn &&
+            Convert.ToHexString(
+                roleAssignments[ActuatorRoleBindings.MovingArmRole]) ==
+                movingArmSn &&
+            Convert.ToHexString(
+                roleAssignments[ActuatorRoleBindings.LeftConveyorRole]) ==
+                leftConveyorSn,
+            "SN 与机械角色绑定不受扫描顺序影响，未知 SN 不自动分配",
+            failures);
+
         return failures.Count == 0
             ? $"PASS {DateTimeOffset.Now:O}{Environment.NewLine}" +
-              "Protocol, torque configuration, heartbeat, initialization, live motion settings, arbitrary-angle, home and fixed absolute-endpoint sweep flows are valid."
+              "Protocol, torque configuration, heartbeat, initialization, live motion settings, arbitrary-angle, home and pickup-position delivery reuse flows are valid."
             : $"FAIL {DateTimeOffset.Now:O}{Environment.NewLine}" +
               string.Join(Environment.NewLine, failures);
     }

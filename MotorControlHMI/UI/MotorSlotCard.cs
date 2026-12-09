@@ -7,7 +7,6 @@ namespace MotorControlHMI.UI;
 internal sealed record MotorSlotState(
     bool Online,
     int? DeviceId,
-    int? MotorNumber,
     int? Position,
     string? SerialNumber,
     string StatusText,
@@ -28,7 +27,6 @@ internal sealed class MotorSlotCard : Control
     private MotorSlotState state = new(
         Online: false,
         DeviceId: null,
-        MotorNumber: null,
         Position: null,
         SerialNumber: null,
         StatusText: "待测");
@@ -220,7 +218,7 @@ internal sealed class MotorSlotCard : Control
         identityLabel.Text = value.IdentityText ??
             (value.DeviceId is int deviceId
                 ? $"电机 {SlotNumber} · 设备 {deviceId} · " +
-                  $"马达 {value.MotorNumber?.ToString(CultureInfo.InvariantCulture) ?? "—"} · " +
+                  $"{RoleName} · " +
                   value.StatusText
                 : $"电机 {SlotNumber} · 尚未绑定 · {value.StatusText}");
         serialLabel.Text = value.SerialText ??

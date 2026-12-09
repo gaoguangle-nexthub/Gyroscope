@@ -110,7 +110,12 @@ internal static class SingleWheelMove
                 : null;
         }
 
-        var otherDeviceId = deviceId == 1 ? 2 : 1;
+        var otherDeviceId = deviceId switch
+        {
+            1 => 3,
+            2 => 1,
+            _ => 1
+        };
         try
         {
             AddLine($"打开 {portName}，1 Mbit/s，单轮测试");
@@ -133,6 +138,15 @@ internal static class SingleWheelMove
             AddLine(
                 $"设备号 {deviceId} 测试前位置 {before}；" +
                 $"设备号 {otherDeviceId} 位置 {otherBefore}");
+
+            await SendAsync(
+                    MotorProtocol.BuildTorqueConfiguration(
+                        deviceId,
+                        MotorTorqueLimits.MaximumLevel,
+                        motorNumber: Math.Clamp(deviceId, 0, 15),
+                        directionBit: true))
+                .ConfigureAwait(false);
+            await Task.Delay(20, cancellationToken).ConfigureAwait(false);
 
             for (var write = 0; write < 3; write++)
             {
@@ -201,7 +215,9 @@ internal static class SingleWheelMove
 
                         if (home
                                 ? Math.Abs(value) <= 50
-                                : Math.Abs(moved) >= Math.Abs(target) - 50)
+                                : (target > 0
+                                    ? moved >= target - 50
+                                    : moved <= target + 50))
                         {
                             break;
                         }
