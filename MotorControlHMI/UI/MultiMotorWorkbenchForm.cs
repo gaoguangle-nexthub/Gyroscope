@@ -1,0 +1,7775 @@
+using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO.Ports;
+using System.Text.Json;
+using MotorControlHMI.Models;
+using MotorControlHMI.Protocol;
+using MotorControlHMI.Services;
+
+namespace MotorControlHMI.UI;
+
+internal sealed class MultiMotorWorkbenchForm : Form
+{
+    private const int PositionTolerance = 10;
+    private const double ConveyorDistanceToleranceMm = 1.0;
+    private const double ConveyorFastApproachReserveMm = 20.0;
+    private const uint ConveyorSlowSpeedProtocol = 200;
+    private const uint ConveyorSlowAccelerationProtocol = 500;
+    private const int ScanIdStart = 1;
+    private const int ScanIdEnd = 5;
+    private const int MotorCount = 5;
+    private const int ActuatorMappingVersion = 1;
+    private const int RightConveyorDeviceId = 1;
+    private const int LeftConveyorDeviceId = 2;
+    private const int GripperDeviceId = 3;
+    private const int RotatingArmDeviceId = 4;
+    private const int MovingArmDeviceId = 5;
+    private const int TofFrontBackDeviceId = 25;
+    private const int TofLeftDeviceId = 26;
+    private const double GripperTravelCm = 90.0;
+    private const double GripperPartialRetractTravelCm = 40.0;
+    private const double PickupFrontDistanceMm = 85.0;
+    private const double PickupFrontMaximumDistanceMm = 100.0;
+    private const double PickupLeftStopDistanceMm = 35.0;
+    private const double DeliveryLeftTargetDistanceMm = 180.0;
+    private const double DeliveryLeftMaximumDistanceMm = 200.0;
+    private const double DeliveryRotatingArmEndAngleDegrees = 0.0;
+    private const double DeliveryBarrierRunwayMm = 1000.0;
+    private const int SingleAxisJogTargetCounts = 500;
+    private static readonly TimeSpan DeliveryBarrierStallDuration =
+        TimeSpan.FromSeconds(1);
+    private const string GripperExtendedState = "伸出";
+    private const string GripperRetractedState = "收回";
+    private const string GripperPartialRetractedState = "收回45°";
+    private const string GripperFaultState = "位置异常";
+    private static readonly string[] AxisRoleNames =
+        ["传送带", "传送带", "钩爪", "旋转机械臂", "移动机械臂"];
+    private static readonly int[] MotorCardDisplayOrder =
+        [5, 4, 3, 1];
+    // Keep the tested flybox motor roles stable even when SN responses arrive in another order.
+    private static readonly IReadOnlyDictionary<string, int> KnownFixedMotorSerialAssignments =
+        new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["17050407F5AE00"] = 1,
+            ["18031C07E3FD00"] = 2,
+            ["17050A0752B800"] = 3,
+            ["17061D07EEF900"] = 4,
+            ["17061E0791FC00"] = 5
+        };
+
+    private readonly SlcanTransport transport = new();
+    private readonly CancellationTokenSource lifetimeCancellation = new();
+    private readonly List<CanFrame> frames = new();
+    private readonly object framesGate = new();
+    private readonly Dictionary<string, int> serialNumberToDevice = new(
+        StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<int, int> motorNumberByDevice = new();
+    private readonly Dictionary<int, double> countsPerMillimeterByDevice = new();
+    private readonly string settingsPath;
+    private readonly string runLogPath;
+    private readonly object runLogGate = new();
+    private bool initialized;
+
+    private readonly ComboBox portCombo = Theme.ComboBox();
+    private readonly ComboBox bitrateCombo = Theme.ComboBox();
+    private readonly FlatButton refreshButton = new("刷新串口");
+    private readonly FlatButton connectButton = new("连接 CAN", primary: true);
+    private readonly FlatButton scanButton = new("刷新固定电机");
+    private readonly Label connectionState = Theme.Label("未连接", 10.5F, Theme.Muted, FontStyle.Bold);
+    private readonly Label workState = Theme.Label(
+        "连接后先扫描，不会自动发送运动目标。",
+        11F,
+        Theme.Muted);
+
+    private readonly ListView serialNumberList = CreateListView();
+    private readonly ListView deviceList = CreateListView();
+    private readonly MotorSlotCard[] motorCards = Enumerable.Range(1, MotorCount)
+        .Select(slot => new MotorSlotCard(slot, AxisRoleNames[slot - 1]))
+        .ToArray();
+    private readonly Label selectedSerialNumber = Theme.Label("未选择 SN", 11F, Theme.Text);
+    private readonly Label selectedMotorTitle = Theme.Label(
+        "传送带",
+        14F,
+        Theme.Text,
+        FontStyle.Bold);
+    private readonly NumericUpDown targetDeviceId = Theme.NumberBox(1, 1, 255);
+    private readonly NumericUpDown targetMotorNumber = Theme.NumberBox(1, 0, 15);
+    private readonly NumericUpDown torqueLevel = Theme.NumberBox(1, 1, 15);
+    private readonly TextBox wheelDiameterMm = Theme.TextBox("75.5");
+    private readonly CheckBox directionBit = new()
+    {
+        Text = "方向位 bit7 = 1",
+        Checked = true,
+        AutoSize = true,
+        ForeColor = Theme.Text,
+        Font = Theme.Ui(9F)
+    };
+    private readonly TextBox distanceMm = Theme.TextBox("10");
+    private readonly ComboBox clawMotionState = Theme.ComboBox();
+    private readonly Label motionActionValue = Theme.Label(
+        "距离",
+        11F,
+        Theme.Text,
+        FontStyle.Bold);
+    private readonly TextBox countsPerTurn = Theme.TextBox("2372");
+    private readonly Label motionValueTitle = Theme.Label("目标距离(cm)", 10F, Theme.Muted);
+    private readonly TextBox speedMetersPerSecond = Theme.TextBox("0.02");
+    private readonly TextBox accelerationMetersPerSecond2 = Theme.TextBox("0.05");
+    private readonly Label conveyorSpeedTitle = Theme.Label(
+        "速度 (m/s)",
+        10F,
+        Theme.Muted);
+    private readonly TextBox conveyorSpeedMetersPerSecond = Theme.TextBox("0.2");
+    private readonly Label conveyorAccelerationTitle = Theme.Label(
+        "加速度 (m/s²)",
+        10F,
+        Theme.Muted);
+    private readonly TextBox conveyorAccelerationMetersPerSecond2 = Theme.TextBox("0.5");
+    private readonly FlatButton bindButton = new("绑定选中 SN");
+    private readonly FlatButton autoBindButton = new("自动绑定全部");
+    private readonly FlatButton initializeMotorsButton = new("初始化电机", primary: true);
+    private readonly FlatButton moveSelectedButton = new("运动选中电机");
+    private readonly FlatButton singleAxisJogButton = new("单轴点动测试");
+    private readonly FlatButton zeroPositionsButton = new("初始化位置");
+    private readonly FlatButton takeGoodsButton = new("快捷任务 · 一键取货", primary: true);
+    private readonly FlatButton deliverGoodsButton = new("快捷任务 · 一键送货", primary: true);
+    private readonly FlatButton stopAllButton = new("停止并释放", primary: false)
+    {
+        Danger = true
+    };
+
+    private readonly TextBox tofRoiStart = Theme.TextBox("0x11");
+    private readonly TextBox tofRoiEnd = Theme.TextBox("0x22");
+    private readonly TextBox tofLightThreshold = Theme.TextBox("0xFF");
+    private readonly TextBox tofRotation = Theme.TextBox("0x00");
+    private readonly TextBox tofMode = Theme.TextBox("0x05");
+    private readonly TextBox tofFrontBackDeviceIdBox = Theme.TextBox("25");
+    private readonly TextBox tofLeftDeviceIdBox = Theme.TextBox("26");
+    private readonly Label tofStateValue = Theme.Label(
+        "前后 / 左侧 TOF · 未开始",
+        10.5F,
+        Theme.Muted,
+        FontStyle.Bold);
+    private readonly DualDistanceTrendChart distanceChart = new();
+    private readonly FlatButton clearChartButton = new("清空曲线");
+    private readonly Label metricMotorValue = Theme.Label(
+        "0/5 在线",
+        18F,
+        Theme.Muted);
+    private readonly Label metricTofAValue = Theme.Label(
+        "—",
+        22F,
+        Theme.Muted,
+        FontStyle.Bold);
+    private readonly Label metricTofBValue = Theme.Label(
+        "—",
+        22F,
+        Theme.Muted,
+        FontStyle.Bold);
+    private readonly Label metricSelectedMotorValue = Theme.Label(
+        "传送带 / 0x01 + 0x02",
+        18F,
+        Theme.Text);
+    private readonly FlatButton startTofButton = new("开始测距", primary: true);
+    private readonly FlatButton stopTofButton = new("关闭测距");
+    private readonly FlatButton resetTofButton = new("复位 TOF")
+    {
+        Danger = true
+    };
+    private readonly object tofGate = new();
+    private readonly Dictionary<int, Tof8Measurement> latestTofByDevice = new();
+    private readonly Dictionary<int, Tof8Measurement> latestValidTofByDevice = new();
+    private readonly Dictionary<long, DateTimeOffset> expectedTofStatusChannels = new();
+    private readonly Dictionary<int, DateTimeOffset> lastTofReportLogAtByDevice = new();
+    private double? movingArmTofOriginMm;
+    private double? movingArmTofNetMm;
+    private double? conveyorTofOriginMm;
+    private double? conveyorTofNetMm;
+    private int tofFrontBackDeviceId = TofFrontBackDeviceId;
+    private int tofLeftDeviceId = TofLeftDeviceId;
+    private CancellationTokenSource? tofPollingCancellation;
+
+    private CancellationTokenSource? operationCancellation;
+    private bool busy;
+    private bool scanning;
+    private bool initialPositionPreset;
+    private bool allowClose;
+    private int selectedSlot = 1;
+    private string gripperState = GripperRetractedState;
+    private TableLayoutPanel? contentRoot;
+    private Panel? contentScrollHost;
+    private TableLayoutPanel? motionSectionTable;
+    private TableLayoutPanel? motionParameters;
+
+    public MultiMotorWorkbenchForm()
+    {
+        settingsPath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "MotorControlHMI",
+            "flybox-workbench-v1.json");
+        runLogPath = Path.Combine(
+            AppContext.BaseDirectory,
+            $"flybox-run-{DateTime.Now:yyyyMMdd-HHmmss}.log");
+        Text = "FlyBox 飞箱调试上位机 · CAN / TOF8";
+        StartPosition = FormStartPosition.CenterParent;
+        MinimumSize = new Size(980, 620);
+        Size = new Size(1540, 920);
+        WindowState = FormWindowState.Maximized;
+        BackColor = Theme.Ground;
+        ForeColor = Theme.Text;
+        Font = Theme.Ui(9F);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        DoubleBuffered = true;
+
+        transport.FrameReceived += OnFrameReceived;
+        transport.LineReceived += OnLineReceived;
+        transport.Faulted += OnTransportFaulted;
+
+        ConfigureTypography();
+        BuildLayout();
+        ConfigureLists();
+        LoadParameters();
+        RefreshMotorCards();
+        BindParameterPersistence();
+        AddLog($"运行日志：{runLogPath}");
+        UpdateControlState();
+
+        Shown += (_, _) =>
+        {
+            RefreshPorts();
+            WindowState = FormWindowState.Maximized;
+            BeginInvoke(FitContentRoot);
+        };
+        FormClosing += OnFormClosing;
+        FormClosed += (_, _) =>
+        {
+            SaveParameters();
+            lifetimeCancellation.Cancel();
+            lifetimeCancellation.Dispose();
+        };
+    }
+
+    private void BuildLayout()
+    {
+        var root = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            BackColor = Theme.Ground,
+            Padding = new Padding(24, 14, 24, 12),
+            ColumnCount = 1,
+            RowCount = 4,
+            Margin = Padding.Empty,
+            MinimumSize = new Size(980, 1450),
+            Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
+        };
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 142F));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 142F));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 38F));
+        root.Controls.Add(BuildHeader(), 0, 0);
+        root.Controls.Add(BuildMetricBand(), 0, 1);
+        root.Controls.Add(BuildBody(), 0, 2);
+        root.Controls.Add(workState, 0, 3);
+
+        var scrollHost = new Panel
+        {
+            Dock = DockStyle.Fill,
+            AutoScroll = true,
+            BackColor = Theme.Ground,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty
+        };
+        scrollHost.Controls.Add(root);
+        contentRoot = root;
+        contentScrollHost = scrollHost;
+        scrollHost.Resize += (_, _) =>
+        {
+            if (IsHandleCreated)
+            {
+                BeginInvoke(FitContentRoot);
+            }
+        };
+        Controls.Add(scrollHost);
+        FitContentRoot();
+    }
+
+    private void FitContentRoot()
+    {
+        if (contentRoot is null || contentScrollHost is null)
+        {
+            return;
+        }
+
+        var width = Math.Max(
+            980,
+            contentScrollHost.ClientSize.Width -
+            (contentScrollHost.VerticalScroll.Visible
+                ? SystemInformation.VerticalScrollBarWidth
+                : 0));
+        contentRoot.Width = width;
+        contentRoot.Height = Math.Max(1450, contentScrollHost.ClientSize.Height);
+    }
+
+    private void ConfigureTypography()
+    {
+        portCombo.Font = Theme.Ui(10.5F);
+        bitrateCombo.Font = Theme.Ui(10.5F);
+        foreach (var box in new[]
+                 {
+                     targetDeviceId,
+                     targetMotorNumber,
+                     torqueLevel
+                 })
+        {
+            box.Font = Theme.Numeric(10.5F, FontStyle.Bold);
+        }
+
+        foreach (var box in new[]
+                 {
+                     wheelDiameterMm,
+                     distanceMm,
+                     countsPerTurn,
+                     speedMetersPerSecond,
+                     accelerationMetersPerSecond2,
+                     conveyorSpeedMetersPerSecond,
+                     conveyorAccelerationMetersPerSecond2,
+                     tofRoiStart,
+                     tofRoiEnd,
+                     tofLightThreshold,
+                     tofRotation,
+                     tofMode,
+                     tofFrontBackDeviceIdBox,
+                     tofLeftDeviceIdBox
+                 })
+        {
+            box.Font = Theme.Numeric(11F);
+        }
+
+        directionBit.Font = Theme.Ui(11F);
+        targetMotorNumber.ReadOnly = true;
+        targetMotorNumber.Increment = 0;
+        tofFrontBackDeviceIdBox.ReadOnly = true;
+        tofLeftDeviceIdBox.ReadOnly = true;
+        selectedSerialNumber.Font = Theme.Ui(11.5F, FontStyle.Bold);
+        selectedSerialNumber.ForeColor = Theme.Text;
+        selectedMotorTitle.Font = Theme.Ui(16F, FontStyle.Bold);
+        foreach (var button in new[]
+                 {
+                     refreshButton,
+                     connectButton,
+                     scanButton,
+                     bindButton,
+                     autoBindButton,
+                     initializeMotorsButton,
+                     moveSelectedButton,
+                     singleAxisJogButton,
+                     zeroPositionsButton,
+                     takeGoodsButton,
+                     deliverGoodsButton,
+                     stopAllButton,
+                     startTofButton,
+                     stopTofButton,
+                     resetTofButton
+                 })
+        {
+            button.Font = Theme.Ui(10.5F, FontStyle.Bold);
+        }
+
+        UpdateMotionMode();
+    }
+
+    private Control BuildHeader()
+    {
+        var header = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 1,
+            Margin = Padding.Empty,
+            BackColor = Theme.Ground
+        };
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 45F));
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 55F));
+
+        var identity = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 3,
+            Margin = Padding.Empty
+        };
+        identity.Padding = new Padding(2, 4, 0, 0);
+        identity.RowStyles.Add(new RowStyle(SizeType.Absolute, 70F));
+        identity.RowStyles.Add(new RowStyle(SizeType.Absolute, 32F));
+        identity.RowStyles.Add(new RowStyle(SizeType.Absolute, 36F));
+        identity.Controls.Add(
+            Theme.Label("FlyBox 飞箱调试台", 25F, Theme.Text, FontStyle.Bold),
+            0,
+            0);
+        identity.Controls.Add(
+            Theme.Label(
+                "TOF8 测距 · 固定设备号电机 · 移动 / 旋转机械臂 · 传送带 · 钩爪",
+                11F,
+                Theme.Muted),
+            0,
+            1);
+        identity.Controls.Add(connectionState, 0, 2);
+
+        var tools = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 10,
+            RowCount = 1,
+            Padding = new Padding(0, 30, 0, 30),
+            Margin = Padding.Empty
+        };
+        tools.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        tools.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 140F));
+        tools.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 8F));
+        tools.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 132F));
+        tools.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 8F));
+        tools.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 112F));
+        tools.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 8F));
+        tools.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 168F));
+        tools.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 18F));
+        tools.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 140F));
+        foreach (var bitrate in CanBitrateOption.All)
+        {
+            bitrateCombo.Items.Add(bitrate);
+        }
+
+        bitrateCombo.DisplayMember = nameof(CanBitrateOption.Name);
+        bitrateCombo.SelectedIndex = 0;
+        tools.Controls.Add(portCombo, 1, 0);
+        tools.Controls.Add(bitrateCombo, 3, 0);
+        tools.Controls.Add(refreshButton, 5, 0);
+        tools.Controls.Add(scanButton, 7, 0);
+        tools.Controls.Add(connectButton, 9, 0);
+
+        refreshButton.Click += (_, _) => RefreshPorts();
+        connectButton.Click += async (_, _) => await ToggleConnectionAsync();
+        scanButton.Click += async (_, _) => await ScanAllAsync();
+
+        header.Controls.Add(identity, 0, 0);
+        header.Controls.Add(tools, 1, 0);
+        return header;
+    }
+
+    private Control BuildMetricBand()
+    {
+        var card = new CardPanel
+        {
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, 0, 0, 10),
+            Padding = new Padding(20, 10, 20, 10)
+        };
+        var grid = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 4,
+            RowCount = 1,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty,
+            BackColor = Theme.Surface
+        };
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 28F));
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 28F));
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 22F));
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 22F));
+        grid.Controls.Add(
+            MetricCell("TOF · 前后距离", metricTofAValue, "实时测量"),
+            0,
+            0);
+        grid.Controls.Add(
+            MetricCell("TOF · 左侧距离", metricTofBValue, "实时测量"),
+            1,
+            0);
+        grid.Controls.Add(
+            MetricCell("电机在线", metricMotorValue, "固定设备号 1～5"),
+            2,
+            0);
+        grid.Controls.Add(
+            MetricCell("当前执行器", metricSelectedMotorValue, "单击上方卡片切换"),
+            3,
+            0);
+        card.Controls.Add(grid);
+        clearChartButton.Click += (_, _) => distanceChart.Clear();
+        return card;
+    }
+
+    private static Control MetricCell(
+        string title,
+        Label value,
+        string detail)
+    {
+        var cell = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 3,
+            Margin = new Padding(12, 0, 12, 0),
+            Padding = Padding.Empty,
+            BackColor = Theme.Surface
+        };
+        cell.RowStyles.Add(new RowStyle(SizeType.Absolute, 24F));
+        cell.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+        cell.RowStyles.Add(new RowStyle(SizeType.Absolute, 22F));
+        cell.Controls.Add(Theme.Label(title, 10F, Theme.Muted), 0, 0);
+        value.Dock = DockStyle.Fill;
+        value.Margin = Padding.Empty;
+        cell.Controls.Add(value, 0, 1);
+        cell.Controls.Add(Theme.Label(detail, 9F, Theme.Faint), 0, 2);
+        return cell;
+    }
+
+    private Control BuildMotorStrip()
+    {
+        var strip = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = MotorCardDisplayOrder.Length,
+            RowCount = 1,
+            Margin = new Padding(0, 0, 0, 14),
+            Padding = Padding.Empty,
+            BackColor = Theme.Ground
+        };
+        for (var index = 0; index < MotorCardDisplayOrder.Length; index++)
+        {
+            strip.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25F));
+            var card = motorCards[MotorCardDisplayOrder[index] - 1];
+            card.Selected = card.SlotNumber == selectedSlot;
+            card.Click += (_, _) => SelectMotorSlot(card.SlotNumber);
+            strip.Controls.Add(card, index, 0);
+        }
+
+        return strip;
+    }
+
+    private Control BuildBody()
+    {
+        var body = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 1,
+            Margin = Padding.Empty,
+            BackColor = Theme.Ground
+        };
+        body.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 286F));
+        body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        body.Controls.Add(BuildBindingPanel(), 0, 0);
+        body.Controls.Add(BuildRightColumn(), 1, 0);
+        return body;
+    }
+
+    private Control BuildBindingPanel()
+    {
+        var card = new CardPanel
+        {
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, 0, 10, 0),
+            Padding = new Padding(16)
+        };
+        var table = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 3,
+            Margin = Padding.Empty
+        };
+        table.RowStyles.Add(new RowStyle(SizeType.Absolute, 46F));
+        table.RowStyles.Add(new RowStyle(SizeType.Absolute, 44F));
+        table.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+        table.Controls.Add(
+            Theme.Label("设备与通用参数", 16F, Theme.Text, FontStyle.Bold),
+            0,
+            0);
+        table.Controls.Add(
+            Theme.Label(
+                "速度 / 加速度用于其余电机，传送带单独设置",
+                10F,
+                Theme.Muted),
+            0,
+            1);
+
+        var fields = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 6,
+            Margin = new Padding(0, 10, 0, 0)
+        };
+        fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 114F));
+        fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        for (var index = 0; index < 5; index++)
+        {
+            fields.RowStyles.Add(new RowStyle(SizeType.Absolute, 56F));
+        }
+        fields.RowStyles.Add(new RowStyle(SizeType.Absolute, 46F));
+        AddField(fields, 0, "自动马达号", targetMotorNumber);
+        AddField(fields, 1, "力矩等级", torqueLevel);
+        AddField(fields, 2, "轮径 mm", wheelDiameterMm);
+        AddField(fields, 3, "速度", speedMetersPerSecond);
+        AddField(fields, 4, "加速度", accelerationMetersPerSecond2);
+        fields.Controls.Add(directionBit, 1, 5);
+        table.Controls.Add(fields, 0, 2);
+
+        card.Controls.Add(table);
+        return card;
+    }
+
+    private Control BuildRightColumn()
+    {
+        bindButton.Click += async (_, _) => await BindSelectedAsync();
+        autoBindButton.Click += async (_, _) => await AutoBindAllAsync();
+        moveSelectedButton.Click += async (_, _) => await MoveSelectedAsync();
+        singleAxisJogButton.Click += async (_, _) => await JogSelectedDeviceAsync();
+        initializeMotorsButton.Click += async (_, _) => await InitializeMotorsAsync();
+        zeroPositionsButton.Click += async (_, _) => await ZeroPositionsAsync();
+        takeGoodsButton.Click += async (_, _) => await TakeGoodsAsync();
+        deliverGoodsButton.Click += async (_, _) => await DeliverGoodsAsync();
+        stopAllButton.Click += async (_, _) => await StopAllAsync();
+        serialNumberList.SelectedIndexChanged += (_, _) => OnSerialSelectionChanged();
+        deviceList.SelectedIndexChanged += (_, _) => OnDeviceSelectionChanged();
+        startTofButton.Click += async (_, _) => await StartTofMeasurementAsync();
+        stopTofButton.Click += async (_, _) =>
+            await RunTofOperationAsync(
+                "关闭 TOF8 连续测距",
+                token => SetTofContinuousAsync(false, token));
+        resetTofButton.Click += async (_, _) => await ResetTofAsync();
+
+        var root = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 2,
+            Margin = Padding.Empty
+        };
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 244F));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+        root.Controls.Add(BuildMotorStrip(), 0, 0);
+        root.Controls.Add(BuildMonitorWorkspace(), 0, 1);
+        return root;
+    }
+
+    private Control BuildMonitorWorkspace()
+    {
+        var workspace = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 1,
+            Margin = Padding.Empty
+        };
+        workspace.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        workspace.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 360F));
+        workspace.Controls.Add(BuildChartCard(), 0, 0);
+
+        var controls = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 2,
+            Margin = new Padding(10, 0, 0, 0)
+        };
+        controls.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        controls.RowStyles.Add(new RowStyle(SizeType.Absolute, 218F));
+        controls.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+        controls.Controls.Add(BuildTofPanel(), 0, 0);
+        controls.Controls.Add(BuildMotionAndActions(), 0, 1);
+        workspace.Controls.Add(controls, 1, 0);
+        return workspace;
+    }
+
+    private Control BuildChartCard()
+    {
+        var card = new CardPanel
+        {
+            Dock = DockStyle.Fill,
+            Margin = Padding.Empty,
+            Padding = new Padding(18)
+        };
+        var table = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 2,
+            Margin = Padding.Empty
+        };
+        table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 102F));
+        table.RowStyles.Add(new RowStyle(SizeType.Absolute, 42F));
+        table.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+
+        var heading = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 1,
+            Margin = Padding.Empty
+        };
+        heading.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        heading.Controls.Add(
+            Theme.Label("实时测距曲线 · 60 秒", 14F, Theme.Text, FontStyle.Bold),
+            0,
+            0);
+        table.Controls.Add(heading, 0, 0);
+        table.SetColumnSpan(heading, 2);
+
+        distanceChart.Dock = DockStyle.Fill;
+        distanceChart.Margin = new Padding(0, 4, 0, 0);
+        table.Controls.Add(distanceChart, 0, 1);
+        clearChartButton.Dock = DockStyle.None;
+        clearChartButton.Width = 92;
+        clearChartButton.Height = 32;
+        clearChartButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        clearChartButton.Margin = new Padding(10, 4, 0, 0);
+        table.Controls.Add(clearChartButton, 1, 1);
+        card.Controls.Add(table);
+        return card;
+    }
+
+    private Control BuildTofPanel()
+    {
+        var card = new CardPanel
+        {
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, 0, 0, 10),
+            Padding = new Padding(18)
+        };
+        var table = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 3,
+            Margin = Padding.Empty
+        };
+        table.RowStyles.Add(new RowStyle(SizeType.Absolute, 54F));
+        table.RowStyles.Add(new RowStyle(SizeType.Absolute, 38F));
+        table.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+
+        var heading = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 2,
+            Margin = Padding.Empty
+        };
+        heading.RowStyles.Add(new RowStyle(SizeType.Absolute, 30F));
+        heading.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+        heading.Controls.Add(
+            Theme.Label("TOF 测距", 15F, Theme.Text, FontStyle.Bold),
+            0,
+            0);
+        tofStateValue.TextAlign = ContentAlignment.MiddleLeft;
+        heading.Controls.Add(tofStateValue, 0, 1);
+        table.Controls.Add(heading, 0, 0);
+
+        var ids = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 4,
+            RowCount = 1,
+            Margin = new Padding(0, 2, 0, 2)
+        };
+        ids.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 70F));
+        ids.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
+        ids.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 70F));
+        ids.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
+        ids.Controls.Add(Theme.Label("前后ID", 9F, Theme.Muted), 0, 0);
+        ids.Controls.Add(tofFrontBackDeviceIdBox, 1, 0);
+        ids.Controls.Add(Theme.Label("左侧ID", 9F, Theme.Muted), 2, 0);
+        ids.Controls.Add(tofLeftDeviceIdBox, 3, 0);
+        tofFrontBackDeviceIdBox.Margin = new Padding(0, 3, 10, 3);
+        tofLeftDeviceIdBox.Margin = new Padding(0, 3, 0, 3);
+        table.Controls.Add(ids, 0, 1);
+
+        var actions = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            Height = 84,
+            ColumnCount = 2,
+            RowCount = 2,
+            Margin = new Padding(0, 6, 0, 0)
+        };
+        for (var index = 0; index < 2; index++)
+        {
+            actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
+            actions.RowStyles.Add(new RowStyle(SizeType.Percent, 50F));
+        }
+        foreach (var button in new[]
+                 {
+                     startTofButton,
+                     stopTofButton,
+                     resetTofButton
+                 })
+        {
+            button.Margin = new Padding(3, 4, 3, 4);
+        }
+        actions.Controls.Add(startTofButton, 0, 0);
+        actions.Controls.Add(stopTofButton, 1, 0);
+        actions.Controls.Add(resetTofButton, 0, 1);
+        table.Controls.Add(actions, 0, 2);
+        card.Controls.Add(table);
+        return card;
+    }
+
+    private Control BuildMotionAndActions()
+    {
+        var card = new CardPanel
+        {
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, 0, 0, 10),
+            Padding = new Padding(20)
+        };
+        var table = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 3,
+            Margin = Padding.Empty
+        };
+        motionSectionTable = table;
+        table.RowStyles.Add(new RowStyle(SizeType.Absolute, 48F));
+        table.RowStyles.Add(new RowStyle(SizeType.Absolute, 188F));
+        table.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+        table.Controls.Add(selectedMotorTitle, 0, 0);
+
+        var parameters = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 4,
+            Margin = new Padding(0, 8, 0, 0)
+        };
+        motionParameters = parameters;
+        for (var index = 0; index < 2; index++)
+        {
+            parameters.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
+        }
+
+        parameters.RowStyles.Add(new RowStyle(SizeType.Absolute, 38F));
+        parameters.RowStyles.Add(new RowStyle(SizeType.Absolute, 38F));
+        parameters.RowStyles.Add(new RowStyle(SizeType.Absolute, 30F));
+        parameters.RowStyles.Add(new RowStyle(SizeType.Absolute, 54F));
+        conveyorSpeedTitle.Margin = Padding.Empty;
+        conveyorAccelerationTitle.Margin = Padding.Empty;
+        conveyorSpeedMetersPerSecond.Dock = DockStyle.None;
+        conveyorSpeedMetersPerSecond.Anchor =
+            AnchorStyles.Left | AnchorStyles.Right;
+        conveyorSpeedMetersPerSecond.Margin = new Padding(0, 7, 14, 7);
+        conveyorAccelerationMetersPerSecond2.Dock = DockStyle.None;
+        conveyorAccelerationMetersPerSecond2.Anchor =
+            AnchorStyles.Left | AnchorStyles.Right;
+        conveyorAccelerationMetersPerSecond2.Margin =
+            new Padding(0, 7, 14, 7);
+        var actionTitle = Theme.Label("动作", 10F, Theme.Muted);
+        actionTitle.Margin = Padding.Empty;
+        motionValueTitle.Margin = Padding.Empty;
+        motionActionValue.Margin = new Padding(0, 4, 14, 4);
+        distanceMm.Dock = DockStyle.None;
+        distanceMm.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+        distanceMm.Margin = new Padding(0, 12, 14, 12);
+        parameters.Controls.Add(conveyorSpeedTitle, 0, 0);
+        parameters.Controls.Add(conveyorSpeedMetersPerSecond, 1, 0);
+        parameters.Controls.Add(conveyorAccelerationTitle, 0, 1);
+        parameters.Controls.Add(
+            conveyorAccelerationMetersPerSecond2,
+            1,
+            1);
+        parameters.Controls.Add(actionTitle, 0, 2);
+        parameters.Controls.Add(motionValueTitle, 1, 2);
+        parameters.Controls.Add(motionActionValue, 0, 3);
+        parameters.Controls.Add(distanceMm, 1, 3);
+        clawMotionState.Items.AddRange(
+        [
+            GripperExtendedState,
+            GripperRetractedState,
+            GripperPartialRetractedState
+        ]);
+        clawMotionState.SelectedIndex = 1;
+        clawMotionState.Visible = false;
+        clawMotionState.Dock = DockStyle.None;
+        clawMotionState.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+        clawMotionState.Margin = new Padding(0, 12, 14, 12);
+        parameters.Controls.Add(clawMotionState, 1, 3);
+
+        table.Controls.Add(parameters, 0, 1);
+
+        var actions = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            Height = 232,
+            ColumnCount = 2,
+            RowCount = 5,
+            Margin = new Padding(0, 8, 0, 0)
+        };
+        actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
+        actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
+        for (var index = 0; index < 5; index++)
+        {
+            actions.RowStyles.Add(new RowStyle(SizeType.Percent, 50F));
+        }
+
+        actions.Controls.Add(initializeMotorsButton, 0, 0);
+        actions.Controls.Add(moveSelectedButton, 1, 0);
+        actions.Controls.Add(zeroPositionsButton, 0, 1);
+        actions.Controls.Add(stopAllButton, 1, 1);
+        actions.Controls.Add(singleAxisJogButton, 0, 2);
+        actions.SetColumnSpan(singleAxisJogButton, 2);
+        actions.Controls.Add(takeGoodsButton, 0, 3);
+        actions.SetColumnSpan(takeGoodsButton, 2);
+        actions.Controls.Add(deliverGoodsButton, 0, 4);
+        actions.SetColumnSpan(deliverGoodsButton, 2);
+        table.Controls.Add(actions, 0, 2);
+
+        card.Controls.Add(table);
+        return card;
+    }
+
+    private static void AddField(
+        TableLayoutPanel table,
+        int row,
+        string label,
+        Control control)
+    {
+        table.Controls.Add(Theme.Label(label, 10F, Theme.Muted), 0, row);
+        table.Controls.Add(control, 1, row);
+    }
+
+    private static ListView CreateListView()
+    {
+        return new ListView
+        {
+            Dock = DockStyle.Fill,
+            View = View.Details,
+            FullRowSelect = true,
+            HideSelection = false,
+            MultiSelect = false,
+            GridLines = true,
+            BorderStyle = BorderStyle.FixedSingle,
+            BackColor = Theme.SurfaceRaised,
+            ForeColor = Theme.Text,
+            Font = Theme.Numeric(8.5F),
+            HeaderStyle = ColumnHeaderStyle.Nonclickable
+        };
+    }
+
+    private void ConfigureLists()
+    {
+        serialNumberList.Columns.Add("SN", 245);
+        serialNumberList.Columns.Add("设备号", 82);
+        serialNumberList.Columns.Add("状态", 112);
+        serialNumberList.Resize += (_, _) => FitSerialNumberColumns();
+
+        deviceList.Columns.Add("设备号", 62);
+        deviceList.Columns.Add("马达号", 62);
+        deviceList.Columns.Add("心跳", 52);
+        deviceList.Columns.Add("位置", 82);
+        deviceList.Columns.Add("ACK", 55);
+        deviceList.Columns.Add("SN", 130);
+        FitSerialNumberColumns();
+    }
+
+    private void FitSerialNumberColumns()
+    {
+        if (serialNumberList.Columns.Count != 3)
+        {
+            return;
+        }
+
+        var available = Math.Max(
+            220,
+            serialNumberList.ClientSize.Width - 4);
+        var deviceWidth = available < 260 ? 88 : 100;
+        var statusWidth = available < 260 ? 80 : 90;
+        serialNumberList.Columns[0].Width = Math.Max(
+            80,
+            available - deviceWidth - statusWidth);
+        serialNumberList.Columns[1].Width = deviceWidth;
+        serialNumberList.Columns[2].Width = statusWidth;
+    }
+
+    private void LoadParameters()
+    {
+        try
+        {
+            if (!File.Exists(settingsPath))
+            {
+                return;
+            }
+
+            var settings = JsonSerializer.Deserialize<StoredWorkbenchSettings>(
+                File.ReadAllText(settingsPath));
+            if (settings is null)
+            {
+                return;
+            }
+
+            distanceMm.Text = settings.RotatingArmAngleUnitVersion < 1 &&
+                              settings.MotionMode == 1 &&
+                              double.TryParse(
+                                  settings.Distance,
+                                  NumberStyles.Float,
+                                  CultureInfo.InvariantCulture,
+                                  out var legacyMotorAngle) &&
+                              double.IsFinite(legacyMotorAngle)
+                ? RotatingArmKinematics.MotorAngleToOutputAngle(
+                        legacyMotorAngle)
+                    .ToString("0.###", CultureInfo.InvariantCulture)
+                : settings.Distance;
+            speedMetersPerSecond.Text = settings.SpeedUnitVersion < 1
+                ? ConvertLegacyMillimetersToMeters(settings.Speed)
+                : settings.Speed;
+            accelerationMetersPerSecond2.Text = settings.SpeedUnitVersion < 1
+                ? ConvertLegacyMillimetersToMeters(settings.Acceleration)
+                : settings.Acceleration;
+            conveyorSpeedMetersPerSecond.Text = settings.SpeedUnitVersion < 1
+                ? ConvertLegacyMillimetersToMeters(settings.ConveyorSpeed)
+                : settings.ConveyorSpeed;
+            conveyorAccelerationMetersPerSecond2.Text =
+                settings.SpeedUnitVersion < 1
+                    ? ConvertLegacyMillimetersToMeters(
+                        settings.ConveyorAcceleration)
+                    : settings.ConveyorAcceleration;
+            wheelDiameterMm.Text = settings.WheelDiameter;
+            countsPerTurn.Text = settings.CountsPerTurn;
+            gripperState = GripperRetractedState;
+            torqueLevel.Value = Math.Clamp(settings.TorqueLevel, 1, 15);
+            targetMotorNumber.Value = Math.Clamp(settings.MotorNumber, 0, 15);
+            directionBit.Checked = settings.DirectionBit;
+            countsPerMillimeterByDevice.Clear();
+            foreach (var (deviceId, countsPerMillimeter) in
+                     settings.CountsPerMillimeterByDevice)
+            {
+                if (deviceId is >= 1 and <= 5 &&
+                    countsPerMillimeter is > 0.1 and < 1000)
+                {
+                    countsPerMillimeterByDevice[deviceId] = countsPerMillimeter;
+                }
+            }
+
+            var migratedCalibration = false;
+            if (settings.ActuatorMappingVersion < ActuatorMappingVersion)
+            {
+                var legacyRightConveyor =
+                    settings.CountsPerMillimeterByDevice.TryGetValue(
+                        1,
+                        out var oldRight) &&
+                    oldRight is > 0.1 and < 1000
+                        ? oldRight
+                        : (double?)null;
+                var legacyLeftConveyor =
+                    settings.CountsPerMillimeterByDevice.TryGetValue(
+                        3,
+                        out var oldLeft) &&
+                    oldLeft is > 0.1 and < 1000
+                        ? oldLeft
+                        : (double?)null;
+                var conveyorCalibration =
+                    legacyRightConveyor is double rightCalibration &&
+                    legacyLeftConveyor is double leftCalibration
+                        ? (rightCalibration + leftCalibration) / 2.0
+                        : legacyRightConveyor ??
+                          legacyLeftConveyor ??
+                          6.37;
+                var movingArmCalibration =
+                    settings.CountsPerMillimeterByDevice.TryGetValue(
+                        2,
+                        out var oldMovingArm) &&
+                    oldMovingArm is >= 24.0 and <= 40.0
+                        ? oldMovingArm
+                        : 31.45;
+
+                countsPerMillimeterByDevice.Clear();
+                countsPerMillimeterByDevice[RightConveyorDeviceId] =
+                    conveyorCalibration;
+                countsPerMillimeterByDevice[LeftConveyorDeviceId] =
+                    conveyorCalibration;
+                countsPerMillimeterByDevice[GripperDeviceId] = 10.0;
+                countsPerMillimeterByDevice[MovingArmDeviceId] =
+                    movingArmCalibration;
+                migratedCalibration = true;
+                AddLog(
+                    "设备角色映射已迁移为：1 右传送带、2 左传送带、" +
+                    "3 钩爪、4 旋转机械臂、5 移动机械臂；" +
+                    $"传送带标定 {conveyorCalibration:0.0000} counts/mm，" +
+                    "钩爪标定 10.0000 counts/mm，" +
+                    $"移动机械臂标定 {movingArmCalibration:0.0000} counts/mm。");
+            }
+
+            tofRoiStart.Text = settings.TofRoiStart;
+            tofRoiEnd.Text = settings.TofRoiEnd;
+            tofLightThreshold.Text = settings.TofLightThreshold;
+            tofRotation.Text = settings.TofRotation;
+            tofMode.Text = settings.TofMode;
+            tofFrontBackDeviceIdBox.Text = settings.TofFrontBackDeviceIdText;
+            tofLeftDeviceIdBox.Text = settings.TofLeftDeviceIdText;
+            if (Tof8Protocol.TryParseDeviceId(
+                    tofFrontBackDeviceIdBox.Text,
+                    out var storedFrontBackId))
+            {
+                tofFrontBackDeviceId = storedFrontBackId;
+            }
+            if (Tof8Protocol.TryParseDeviceId(
+                    tofLeftDeviceIdBox.Text,
+                    out var storedLeftId))
+            {
+                tofLeftDeviceId = storedLeftId;
+            }
+
+            if (countsPerMillimeterByDevice.TryGetValue(
+                    MovingArmDeviceId,
+                    out var movingArmCountsPerMillimeter) &&
+                movingArmCountsPerMillimeter is < 24.0 or > 40.0)
+            {
+                countsPerMillimeterByDevice[MovingArmDeviceId] = 31.45;
+                AddLog(
+                    $"移动机械臂标定值 " +
+                    $"{movingArmCountsPerMillimeter:0.0000} counts/mm " +
+                    "超出合理范围，已恢复为 31.4500 counts/mm。");
+                migratedCalibration = true;
+            }
+
+            AddLog($"已恢复上次参数：{settingsPath}");
+            if (migratedCalibration)
+            {
+                SaveParameters();
+            }
+        }
+        catch (Exception exception)
+        {
+            AddLog($"参数恢复失败：{exception.Message}");
+        }
+    }
+
+    private void SaveParameters()
+    {
+        try
+        {
+            var settings = new StoredWorkbenchSettings
+            {
+                Distance = distanceMm.Text,
+                Speed = speedMetersPerSecond.Text,
+                Acceleration = accelerationMetersPerSecond2.Text,
+                ConveyorSpeed = conveyorSpeedMetersPerSecond.Text,
+                ConveyorAcceleration =
+                    conveyorAccelerationMetersPerSecond2.Text,
+                SpeedUnitVersion = 1,
+                WheelDiameter = wheelDiameterMm.Text,
+                CountsPerTurn = countsPerTurn.Text,
+                GripperState = gripperState,
+                RotatingArmAngleUnitVersion = 1,
+                TorqueLevel = (int)torqueLevel.Value,
+                MotorNumber = (int)targetMotorNumber.Value,
+                DirectionBit = directionBit.Checked,
+                CountsPerMillimeterByDevice = countsPerMillimeterByDevice
+                    .ToDictionary(pair => pair.Key, pair => pair.Value),
+                ActuatorMappingVersion = ActuatorMappingVersion,
+                MotionMode = IsRotatingArmSlot(selectedSlot) ? 1 : 0,
+                TofRoiStart = tofRoiStart.Text,
+                TofRoiEnd = tofRoiEnd.Text,
+                TofLightThreshold = tofLightThreshold.Text,
+                TofRotation = tofRotation.Text,
+                TofMode = tofMode.Text,
+                TofFrontBackDeviceIdText = tofFrontBackDeviceIdBox.Text,
+                TofLeftDeviceIdText = tofLeftDeviceIdBox.Text
+            };
+            Directory.CreateDirectory(Path.GetDirectoryName(settingsPath)!);
+            var temporaryPath = settingsPath + ".tmp";
+            File.WriteAllText(
+                temporaryPath,
+                JsonSerializer.Serialize(
+                    settings,
+                    new JsonSerializerOptions { WriteIndented = true }));
+            File.Move(temporaryPath, settingsPath, overwrite: true);
+        }
+        catch
+        {
+        }
+    }
+
+    private void BindParameterPersistence()
+    {
+        foreach (var input in new[]
+                 {
+                     distanceMm,
+                     speedMetersPerSecond,
+                     accelerationMetersPerSecond2,
+                     conveyorSpeedMetersPerSecond,
+                     conveyorAccelerationMetersPerSecond2,
+                     wheelDiameterMm,
+                     countsPerTurn,
+                     tofRoiStart,
+                     tofRoiEnd,
+                     tofLightThreshold,
+                     tofRotation,
+                     tofMode,
+                     tofFrontBackDeviceIdBox,
+                     tofLeftDeviceIdBox
+                 })
+        {
+            input.TextChanged += (_, _) => SaveParameters();
+            input.Leave += (_, _) => SaveParameters();
+            input.KeyDown += (_, args) =>
+            {
+                if (args.KeyCode == Keys.Enter)
+                {
+                    SaveParameters();
+                    args.SuppressKeyPress = true;
+                }
+            };
+        }
+
+        torqueLevel.ValueChanged += (_, _) => SaveParameters();
+        targetMotorNumber.ValueChanged += (_, _) => SaveParameters();
+        directionBit.CheckedChanged += (_, _) => SaveParameters();
+    }
+
+    private void RefreshPorts()
+    {
+        var previous = portCombo.SelectedItem as string;
+        portCombo.Items.Clear();
+        foreach (var port in SerialPort.GetPortNames().OrderBy(value => value))
+        {
+            portCombo.Items.Add(port);
+        }
+
+        if (previous is not null && portCombo.Items.Contains(previous))
+        {
+            portCombo.SelectedItem = previous;
+        }
+        else if (portCombo.Items.Count > 0)
+        {
+            portCombo.SelectedIndex = 0;
+        }
+    }
+
+    private async Task ToggleConnectionAsync()
+    {
+        if (busy)
+        {
+            AddLog("当前任务运行中，不能切换连接。");
+            return;
+        }
+
+        if (transport.IsConnected)
+        {
+            StopTofPolling();
+            await StopAllAsync();
+            await transport.DisconnectAsync();
+            ClearMovingArmTofReference();
+            initialized = false;
+            initialPositionPreset = false;
+            connectionState.Text = "未连接";
+            workState.Text = "CAN 已断开。";
+            UpdateControlState();
+            return;
+        }
+
+        if (portCombo.SelectedItem is not string port ||
+            bitrateCombo.SelectedItem is not CanBitrateOption bitrate)
+        {
+            MessageBox.Show(this, "请选择 CANable2 串口和总线速率。", "无法连接");
+            return;
+        }
+
+        try
+        {
+            busy = true;
+            UpdateControlState();
+            await transport.ConnectAsync(port, bitrate, lifetimeCancellation.Token);
+            ClearMovingArmTofReference();
+            initialized = false;
+            initialPositionPreset = false;
+            connectionState.Text = $"已连接 {port} · {bitrate.Name}";
+            connectionState.ForeColor = Theme.Positive;
+            workState.Text = "已连接，请点击“扫描全部电机”。扫描不会发送目标位置。";
+            AddLog($"已连接 {port}，{bitrate.Name}。");
+        }
+        catch (Exception exception)
+        {
+            AddLog($"连接失败：{exception.Message}");
+            MessageBox.Show(this, exception.Message, "CAN 连接失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        finally
+        {
+            busy = false;
+            UpdateControlState();
+        }
+    }
+
+    private async Task StartTofMeasurementAsync()
+    {
+        if (!TryReadTofConfiguration(
+                out var deviceIds,
+                out var roiStart,
+                out var roiEnd,
+                out var lightThreshold,
+                out var rotation,
+                out var mode))
+        {
+            return;
+        }
+
+        var succeeded = await RunTofOperationAsync(
+            "写入配置并开始 TOF8 测距",
+            async token =>
+            {
+                foreach (var deviceId in deviceIds)
+                {
+                    await SendAsync(
+                        Tof8Protocol.BuildConfiguration(
+                            deviceId,
+                            roiStart,
+                            roiEnd,
+                            rotation,
+                            lightThreshold,
+                            mode),
+                        true,
+                        token);
+                    await Task.Delay(40, token);
+                }
+
+                await SetTofContinuousAsync(true, token);
+            });
+        if (!succeeded)
+        {
+            return;
+        }
+
+        lock (tofGate)
+        {
+            latestTofByDevice.Clear();
+            latestValidTofByDevice.Clear();
+        }
+        metricTofAValue.Text = "等待";
+        metricTofAValue.ForeColor = Theme.Muted;
+        metricTofBValue.Text = "等待";
+        metricTofBValue.ForeColor = Theme.Muted;
+        tofStateValue.Text =
+            $"TOF 前后 0x{tofFrontBackDeviceId:X2} / " +
+            $"左侧 0x{tofLeftDeviceId:X2} · 测距中";
+        tofStateValue.ForeColor = Theme.Positive;
+        AddLog(
+            $"TOF8 启动：设备 {string.Join(" / ", deviceIds.Select(id => $"0x{id:X2}"))}，" +
+            "已自动写入配置并开始连续测距；" +
+            $"ROI 0x{roiStart:X2}～0x{roiEnd:X2}，" +
+            $"光强 0x{lightThreshold:X2}，旋转 0x{rotation:X2}，模式 0x{mode:X2}。");
+    }
+
+    private async Task SetTofContinuousAsync(
+        bool enabled,
+        CancellationToken token)
+    {
+        var deviceIds = ReadTofDeviceIds();
+        StopTofPolling();
+
+        foreach (var deviceId in deviceIds)
+        {
+            ExpectTofStatus(
+                deviceId,
+                Tof8Protocol.ContinuousSwitchChannel);
+            await SendAsync(
+                // This module acknowledges continuous mode but keeps returning
+                // 9999/new=0 samples. Software polling below uses the verified
+                // single-measurement sequence instead.
+                Tof8Protocol.BuildContinuousSwitch(deviceId, false),
+                true,
+                token);
+            await Task.Delay(40, token);
+        }
+
+        if (enabled)
+        {
+            StartTofPolling(deviceIds);
+        }
+
+        tofStateValue.Text = enabled
+            ? $"TOF 前后 0x{tofFrontBackDeviceId:X2} / " +
+              $"左侧 0x{tofLeftDeviceId:X2} · 测距中"
+            : $"TOF 前后 0x{tofFrontBackDeviceId:X2} / " +
+              $"左侧 0x{tofLeftDeviceId:X2} · 已关闭";
+        tofStateValue.ForeColor = enabled
+            ? Theme.Positive
+            : Theme.Muted;
+    }
+
+    private void StartTofPolling(IReadOnlyList<int> deviceIds)
+    {
+        StopTofPolling();
+        var polling = new CancellationTokenSource();
+        lock (tofGate)
+        {
+            tofPollingCancellation = polling;
+        }
+
+        _ = PollTofContinuouslyAsync(deviceIds.ToArray(), polling);
+    }
+
+    private void StopTofPolling()
+    {
+        CancellationTokenSource? polling;
+        lock (tofGate)
+        {
+            polling = tofPollingCancellation;
+            tofPollingCancellation = null;
+        }
+
+        polling?.Cancel();
+    }
+
+    private async Task PollTofContinuouslyAsync(
+        int[] deviceIds,
+        CancellationTokenSource polling)
+    {
+        var token = polling.Token;
+        try
+        {
+            // The module may need more than 100 ms to deliver its first sample.
+            await Task.Delay(150, token);
+            var startupTimer = Stopwatch.StartNew();
+            var startupTimeoutReported = false;
+            while (!token.IsCancellationRequested && transport.IsConnected)
+            {
+                foreach (var deviceId in deviceIds)
+                {
+                    await transport.SendFrameAsync(
+                        Tof8Protocol.BuildSingleMeasurementStart(deviceId),
+                        token);
+                }
+
+                await Task.Delay(120, token);
+                foreach (var deviceId in deviceIds)
+                {
+                    await transport.SendFrameAsync(
+                        Tof8Protocol.BuildMeasurementRequest(deviceId),
+                        token);
+                }
+
+                await Task.Delay(120, token);
+
+                if (!startupTimeoutReported &&
+                    startupTimer.Elapsed >= TimeSpan.FromSeconds(2))
+                {
+                    startupTimeoutReported = true;
+                    var missingIds = deviceIds
+                        .Where(id => GetLatestTofMeasurement(id) is null)
+                        .ToArray();
+                    if (missingIds.Length > 0)
+                    {
+                        PostToUi(UpdateTofPairStatus);
+                        AddLog(
+                            "TOF8 启动后 2 秒内没有收到以下设备号的数据：" +
+                            string.Join(
+                                " / ",
+                                missingIds.Select(id => $"0x{id:X2}")) +
+                            "；开始自动识别实际 TOF 设备号。");
+                        var discovered = await DiscoverTofDeviceIdsAsync(
+                            deviceIds.ToHashSet(),
+                            missingIds.Length,
+                            token);
+                        if (discovered.Count > 0)
+                        {
+                            var discoveredIndex = 0;
+                            if (GetLatestTofMeasurement(deviceIds[0]) is null &&
+                                discoveredIndex < discovered.Count)
+                            {
+                                deviceIds[0] = discovered[discoveredIndex++];
+                                tofFrontBackDeviceId = deviceIds[0];
+                            }
+                            if (GetLatestTofMeasurement(deviceIds[1]) is null &&
+                                discoveredIndex < discovered.Count)
+                            {
+                                deviceIds[1] = discovered[discoveredIndex];
+                                tofLeftDeviceId = deviceIds[1];
+                            }
+
+                            foreach (var discoveredId in discovered)
+                            {
+                                await SendAsync(
+                                    Tof8Protocol.BuildConfiguration(
+                                        discoveredId,
+                                        Tof8Protocol.RoiStartDefault,
+                                        Tof8Protocol.RoiEndDefault,
+                                        rotation: 0,
+                                        Tof8Protocol.LightThresholdDefault,
+                                        Tof8Protocol.Mode4X4AlwaysMeasure),
+                                    true,
+                                    token);
+                                await Task.Delay(40, token);
+                            }
+
+                            PostToUi(() =>
+                            {
+                                tofFrontBackDeviceIdBox.Text =
+                                    tofFrontBackDeviceId.ToString(
+                                        CultureInfo.InvariantCulture);
+                                tofLeftDeviceIdBox.Text =
+                                    tofLeftDeviceId.ToString(
+                                        CultureInfo.InvariantCulture);
+                                UpdateTofPairStatus();
+                            });
+                            AddLog(
+                                "TOF8 自动识别完成：前后 " +
+                                $"0x{tofFrontBackDeviceId:X2}，左侧 " +
+                                $"0x{tofLeftDeviceId:X2}。");
+                        }
+                        else
+                        {
+                            AddLog(
+                                "TOF8 自动识别未找到其他测距设备；" +
+                                "已发送轮询但左侧仍无应答。");
+                        }
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
+        catch (Exception exception)
+        {
+            if (!token.IsCancellationRequested)
+            {
+                AddLog($"TOF8 连续测距读取失败：{exception.Message}");
+            }
+        }
+        finally
+        {
+            lock (tofGate)
+            {
+                if (ReferenceEquals(tofPollingCancellation, polling))
+                {
+                    tofPollingCancellation = null;
+                }
+            }
+
+            polling.Dispose();
+        }
+    }
+
+    private async Task<IReadOnlyList<int>> DiscoverTofDeviceIdsAsync(
+        IReadOnlySet<int> excludedIds,
+        int maximumCount,
+        CancellationToken token)
+    {
+        var found = new List<int>(maximumCount);
+        var candidates = new[]
+            {
+                TofLeftDeviceId,
+                TofFrontBackDeviceId,
+                0x25,
+                0x26,
+                0x19,
+                0x1A
+            }
+            .Concat(Enumerable.Range(6, 250))
+            .Distinct()
+            .Where(id => !excludedIds.Contains(id))
+            .Where(id => id is >= 1 and <= 255)
+            .ToArray();
+
+        PostToUi(() =>
+        {
+            tofStateValue.Text = "TOF · 正在自动识别实际设备号";
+            tofStateValue.ForeColor = Theme.Warning;
+        });
+        AddLog(
+            $"TOF8 自动扫描开始，候选 {candidates.Length} 个设备号。");
+
+        for (var index = 0; index < candidates.Length; index++)
+        {
+            token.ThrowIfCancellationRequested();
+            var deviceId = candidates[index];
+            var scanStart = FrameCount();
+
+            await transport.SendFrameAsync(
+                Tof8Protocol.BuildSingleMeasurementStart(deviceId),
+                token);
+            await Task.Delay(18, token);
+            await transport.SendFrameAsync(
+                Tof8Protocol.BuildMeasurementRequest(deviceId),
+                token);
+            await Task.Delay(52, token);
+
+            var responseFrame = FramesSince(scanStart).LastOrDefault(frame =>
+                frame.Id == Tof8Protocol.ResponseId &&
+                frame.Data.Length >= 3 &&
+                frame.Data[0] == deviceId &&
+                frame.Data[1] == Tof8Protocol.MeasurementChannel);
+            if (responseFrame is not null)
+            {
+                found.Add(deviceId);
+                var raw = BinaryPrimitives.ReadUInt16LittleEndian(
+                    responseFrame.Data.AsSpan(2, 2));
+                AddLog(
+                    $"TOF8 自动识别到设备号 0x{deviceId:X2}，" +
+                    $"raw={raw}。");
+                if (found.Count >= maximumCount)
+                {
+                    break;
+                }
+            }
+
+            if (index % 20 == 0)
+            {
+                var progress = $"0x{deviceId:X2}";
+                PostToUi(() =>
+                {
+                    tofStateValue.Text =
+                        $"TOF · 正在自动识别实际设备号（{progress}）";
+                });
+            }
+        }
+
+        return found;
+    }
+
+    private async Task ResetTofAsync()
+    {
+        if (!TryReadTofDeviceIds(out var deviceIds))
+        {
+            return;
+        }
+        if (MessageBox.Show(
+                this,
+                $"将复位 TOF8 设备 " +
+                $"{string.Join(" / ", deviceIds.Select(id => $"0x{id:X2}"))} " +
+                "的 VL53Lx。测距会短暂中断，确认继续？",
+                "复位 TOF8",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        await RunTofOperationAsync(
+            "复位 TOF8",
+            token =>
+            {
+                return ResetBothTofCoreAsync(deviceIds, token);
+            });
+    }
+
+    private async Task ResetBothTofCoreAsync(
+        IReadOnlyList<int> deviceIds,
+        CancellationToken token)
+    {
+        foreach (var deviceId in deviceIds)
+        {
+            ExpectTofStatus(
+                deviceId,
+                Tof8Protocol.ResetSensorChannel);
+            await SendAsync(
+                Tof8Protocol.BuildReset(deviceId, resetMcu: false),
+                true,
+                token);
+            await Task.Delay(60, token);
+        }
+    }
+
+    private async Task<bool> RunTofOperationAsync(
+        string description,
+        Func<CancellationToken, Task> operation)
+    {
+        if (busy || !transport.IsConnected)
+        {
+            if (!transport.IsConnected)
+            {
+                MessageBox.Show(this, "请先连接 CANable2。", "尚未连接");
+            }
+            return false;
+        }
+
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(
+            lifetimeCancellation.Token);
+        operationCancellation = cancellation;
+        busy = true;
+        workState.Text = $"{description}…";
+        UpdateControlState();
+        try
+        {
+            await operation(cancellation.Token);
+            workState.Text = $"{description}：命令已发送。";
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            AddLog($"{description}已取消。");
+            return false;
+        }
+        catch (Exception exception)
+        {
+            AddLog($"{description}失败：{exception.Message}");
+            MessageBox.Show(
+                this,
+                exception.Message,
+                "TOF8 操作失败",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error);
+            return false;
+        }
+        finally
+        {
+            busy = false;
+            operationCancellation = null;
+            UpdateControlState();
+        }
+    }
+
+    private bool TryReadTofConfiguration(
+        out int[] deviceIds,
+        out byte roiStart,
+        out byte roiEnd,
+        out byte lightThreshold,
+        out byte rotation,
+        out byte mode)
+    {
+        roiStart = 0;
+        roiEnd = 0;
+        lightThreshold = 0;
+        rotation = 0;
+        mode = 0;
+        if (!TryReadTofDeviceIds(out deviceIds))
+        {
+            return false;
+        }
+        if (!Tof8Protocol.TryParseByte(tofRoiStart.Text, out roiStart) ||
+            !Tof8Protocol.TryParseByte(tofRoiEnd.Text, out roiEnd) ||
+            !Tof8Protocol.TryParseByte(tofLightThreshold.Text, out lightThreshold) ||
+            !Tof8Protocol.TryParseByte(tofRotation.Text, out rotation) ||
+            !Tof8Protocol.TryParseByte(tofMode.Text, out mode))
+        {
+            MessageBox.Show(
+                this,
+                "ROI、光强阈值、旋转角和模式必须填写十六进制字节。",
+                "TOF8 参数错误");
+            return false;
+        }
+
+        return true;
+    }
+
+    private bool TryReadTofDeviceIds(out int[] deviceIds)
+    {
+        deviceIds = [];
+        if (!Tof8Protocol.TryParseDeviceId(
+                tofFrontBackDeviceIdBox.Text,
+                out var frontBackId) ||
+            !Tof8Protocol.TryParseDeviceId(
+                tofLeftDeviceIdBox.Text,
+                out var leftId))
+        {
+            MessageBox.Show(
+                this,
+                "前后和左侧 TOF 设备号必须是 1～255。可填写十进制，例如 26；" +
+                "也可填写十六进制，例如 0x1A。",
+                "TOF8 设备号错误");
+            return false;
+        }
+
+        if (frontBackId == leftId)
+        {
+            MessageBox.Show(
+                this,
+                "前后和左侧 TOF 不能使用相同设备号。",
+                "TOF8 设备号重复");
+            return false;
+        }
+
+        if (frontBackId is >= 1 and <= MotorCount ||
+            leftId is >= 1 and <= MotorCount)
+        {
+            MessageBox.Show(
+                this,
+                $"TOF 设备号不能与电机设备号 1～{MotorCount} 重复。",
+                "TOF8 设备号冲突");
+            return false;
+        }
+
+        tofFrontBackDeviceId = frontBackId;
+        tofLeftDeviceId = leftId;
+        deviceIds = [tofFrontBackDeviceId, tofLeftDeviceId];
+        return true;
+    }
+
+    private int[] ReadTofDeviceIds()
+    {
+        return [tofFrontBackDeviceId, tofLeftDeviceId];
+    }
+
+    private void ExpectTofStatus(int deviceId, byte channel)
+    {
+        var key = ((long)deviceId << 8) | channel;
+        lock (tofGate)
+        {
+            expectedTofStatusChannels[key] =
+                DateTimeOffset.Now.AddSeconds(2);
+        }
+    }
+
+    private bool ConsumeExpectedTofStatus(Tof8Status status)
+    {
+        var key = ((long)status.DeviceId << 8) | checked((byte)status.Channel);
+        lock (tofGate)
+        {
+            if (!expectedTofStatusChannels.TryGetValue(
+                    key,
+                    out var expectedUntil) ||
+                expectedUntil < status.ReceivedAt)
+            {
+                return false;
+            }
+
+            expectedTofStatusChannels.Remove(key);
+            return true;
+        }
+    }
+
+    private async Task ScanAllAsync()
+    {
+        if (busy || !transport.IsConnected)
+        {
+            MessageBox.Show(this, "请先连接 CANable2。", "尚未连接");
+            return;
+        }
+
+        using var operation = CancellationTokenSource.CreateLinkedTokenSource(
+            lifetimeCancellation.Token);
+        operationCancellation = operation;
+        busy = true;
+        scanning = true;
+        serialNumberList.Items.Clear();
+        deviceList.Items.Clear();
+        UpdateControlState();
+        var token = operation.Token;
+        var start = FrameCount();
+
+        try
+        {
+            workState.Text = "读取固定电机的 SN…";
+            await SendAsync(MotorProtocol.BuildSnQuery(), logTx: true, token);
+            await Task.Delay(450, token);
+
+            var serialNumbers = FramesSince(start)
+                .Where(frame => frame.Id == MotorProtocol.SnResponseId &&
+                                frame.Data.Length >= 7)
+                .Select(frame => frame.Data.AsSpan(0, 7).ToArray())
+                .Distinct(ByteArrayComparer.Instance)
+                .ToList();
+
+            for (var id = ScanIdStart; id <= ScanIdEnd; id++)
+            {
+                token.ThrowIfCancellationRequested();
+                if (ReadTofDeviceIds().Contains(id))
+                {
+                    // Motor position probing and TOF8 sensor reset share
+                    // 0x0408 / B1=0x08. Never send a motor probe to the TOF
+                    // module's own device address.
+                    continue;
+                }
+
+                workState.Text = $"读取固定设备号 {id}/{ScanIdEnd}…";
+
+                await SendAsync(MotorProtocol.BuildPositionQuery(id), logTx: false, token);
+                await Task.Delay(80, token);
+            }
+
+            await Task.Delay(150, token);
+            var scanFrames = FramesSince(start);
+            var heartbeats = scanFrames
+                .Where(frame => frame.Id is >= 0x0380 and < 0x0400)
+                .Select(frame => checked((int)(frame.Id - 0x0380)))
+                .Distinct()
+                .ToHashSet();
+            var positions = new Dictionary<int, int>();
+            foreach (var frame in scanFrames.Where(frame =>
+                         frame.Id == MotorProtocol.QueryResponseId &&
+                         frame.Data.Length >= 6 &&
+                         frame.Data[1] == MotorProtocol.QueryPositionCommand))
+            {
+                positions[frame.Data[0]] = BinaryPrimitives.ReadInt32LittleEndian(
+                    frame.Data.AsSpan(2, 4));
+            }
+
+            var deviceIds = heartbeats
+                .Concat(positions.Keys)
+                .Where(id => id is >= 1 and <= 255)
+                .Distinct()
+                .OrderBy(id => id)
+                .ToList();
+
+            var recoveredMotors = await RecoverMissingFixedMotorsAsync(
+                serialNumbers,
+                positions.Keys.ToHashSet(),
+                token);
+            if (recoveredMotors.Count > 0)
+            {
+                foreach (var (deviceId, result) in recoveredMotors)
+                {
+                    if (result.Seen)
+                    {
+                        heartbeats.Add(deviceId);
+                    }
+
+                    if (result.Position is int position)
+                    {
+                        positions[deviceId] = position;
+                    }
+                }
+
+                deviceIds = heartbeats
+                    .Concat(positions.Keys)
+                    .Where(id => id is >= 1 and <= 255)
+                    .Distinct()
+                    .OrderBy(id => id)
+                    .ToList();
+            }
+            initialized = deviceIds.Count > 0;
+
+            var detectedSerialNumbers = serialNumbers
+                .Select(Convert.ToHexString)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var staleSerialNumber in serialNumberToDevice.Keys
+                         .Where(key => !detectedSerialNumbers.Contains(key))
+                         .ToArray())
+            {
+                serialNumberToDevice.Remove(staleSerialNumber);
+            }
+
+            var detectedDeviceIds = deviceIds.ToHashSet();
+            foreach (var staleDeviceId in motorNumberByDevice.Keys
+                         .Where(id => !detectedDeviceIds.Contains(id))
+                         .ToArray())
+            {
+                motorNumberByDevice.Remove(staleDeviceId);
+            }
+
+            foreach (var serialNumber in serialNumbers)
+            {
+                AddSerialNumberItem(serialNumber);
+            }
+
+            foreach (var deviceId in deviceIds)
+            {
+                AddDeviceItem(
+                    deviceId,
+                    heartbeats.Contains(deviceId),
+                    positions.TryGetValue(deviceId, out var position)
+                        ? position
+                        : null,
+                    ack: false);
+            }
+            RefreshMotorCards();
+
+            workState.Text =
+                $"固定设备刷新完成：{deviceIds.Count}/5 在线，" +
+                $"{serialNumbers.Count} 个 SN。";
+            AddLog(workState.Text);
+            if (deviceIds.Count == 0 && serialNumbers.Count == 0)
+            {
+                AddLog("没有发现电机。检查 24 V、CAN_H/CAN_L、公共地、终端电阻和总线速率。");
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            AddLog("扫描已取消。");
+        }
+        catch (Exception exception)
+        {
+            AddLog($"扫描失败：{exception.Message}");
+        }
+        finally
+        {
+            scanning = false;
+            busy = false;
+            operationCancellation = null;
+            UpdateControlState();
+        }
+    }
+
+    private async Task<IReadOnlyDictionary<int, BindResult>>
+        RecoverMissingFixedMotorsAsync(
+            IReadOnlyList<byte[]> serialNumbers,
+            IReadOnlySet<int> onlineDeviceIds,
+            CancellationToken token)
+    {
+        var results = new Dictionary<int, BindResult>();
+        if (serialNumbers.Count == 0)
+        {
+            return results;
+        }
+
+        var assignments = BuildFixedMotorSerialAssignments(serialNumbers);
+        if (assignments.Count == 0)
+        {
+            return results;
+        }
+
+        if (!TryReadDouble(wheelDiameterMm, out var wheelMm) ||
+            wheelMm is <= 0 or > 655.35)
+        {
+            AddLog("自动恢复固定电机失败：轮径参数无效。");
+            return results;
+        }
+
+        foreach (var (deviceId, serialNumber) in assignments)
+        {
+            token.ThrowIfCancellationRequested();
+            var serialHex = Convert.ToHexString(serialNumber);
+            serialNumberToDevice[serialHex] = deviceId;
+            motorNumberByDevice[deviceId] = deviceId;
+            if (onlineDeviceIds.Contains(deviceId))
+            {
+                continue;
+            }
+
+            workState.Text = $"自动恢复固定电机 {deviceId}/{MotorCount}…";
+            AddLog($"设备号 {deviceId} 不在线，按 SN {serialHex} 自动重新初始化。");
+            try
+            {
+                results[deviceId] = await BindMotorCoreAsync(
+                    serialNumber,
+                    deviceId,
+                    deviceId,
+                    (int)torqueLevel.Value,
+                    GetWheelDiameterMmForSlot(deviceId, wheelMm),
+                    directionBit.Checked,
+                    token);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception exception)
+            {
+                AddLog($"设备号 {deviceId} 自动恢复失败：{exception.Message}");
+            }
+        }
+
+        return results;
+    }
+
+    private Dictionary<int, byte[]> BuildFixedMotorSerialAssignments(
+        IReadOnlyList<byte[]> serialNumbers)
+    {
+        var assignments = new Dictionary<int, byte[]>();
+        var assignedSerialNumbers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var serialNumber in serialNumbers)
+        {
+            var serialHex = Convert.ToHexString(serialNumber);
+            if (serialNumberToDevice.TryGetValue(serialHex, out var mappedDeviceId) &&
+                mappedDeviceId is >= ScanIdStart and <= ScanIdEnd &&
+                !assignments.ContainsKey(mappedDeviceId))
+            {
+                assignments[mappedDeviceId] = serialNumber;
+                assignedSerialNumbers.Add(serialHex);
+                continue;
+            }
+
+            if (KnownFixedMotorSerialAssignments.TryGetValue(
+                    serialHex,
+                    out var knownDeviceId) &&
+                !assignments.ContainsKey(knownDeviceId))
+            {
+                assignments[knownDeviceId] = serialNumber;
+                assignedSerialNumbers.Add(serialHex);
+            }
+        }
+
+        foreach (var serialNumber in serialNumbers)
+        {
+            var serialHex = Convert.ToHexString(serialNumber);
+            if (assignedSerialNumbers.Contains(serialHex))
+            {
+                continue;
+            }
+
+            var freeDeviceId = Enumerable.Range(ScanIdStart, MotorCount)
+                .FirstOrDefault(id => !assignments.ContainsKey(id));
+            if (freeDeviceId == 0)
+            {
+                break;
+            }
+
+            assignments[freeDeviceId] = serialNumber;
+            assignedSerialNumbers.Add(serialHex);
+        }
+
+        return assignments;
+    }
+
+    private async Task BindSelectedAsync()
+    {
+        if (busy || !transport.IsConnected)
+        {
+            return;
+        }
+
+        if (serialNumberList.SelectedItems.Count != 1 ||
+            serialNumberList.SelectedItems[0].Tag is not byte[] serialNumber)
+        {
+            MessageBox.Show(this, "请先在左侧 SN 列表中选择一个电机。", "未选择 SN");
+            return;
+        }
+
+        if (!TryReadDouble(wheelDiameterMm, out var wheelMm) || wheelMm is <= 0 or > 655.35)
+        {
+            MessageBox.Show(this, "轮径必须在 0～655.35 mm 之间。", "参数错误");
+            return;
+        }
+
+        var deviceId = (int)targetDeviceId.Value;
+        var motorNumber = (int)targetMotorNumber.Value;
+        var torque = (int)torqueLevel.Value;
+        var deviceWheelMm = GetWheelDiameterMmForSlot(deviceId, wheelMm);
+        if (motorNumberByDevice.Any(pair =>
+                pair.Key != deviceId && pair.Value == motorNumber))
+        {
+            MessageBox.Show(
+                this,
+                $"马达号 {motorNumber} 已被设备号 {motorNumberByDevice.First(pair => pair.Value == motorNumber).Key} 使用。",
+                "马达号重复",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return;
+        }
+
+        var answer = MessageBox.Show(
+            this,
+            $"SN：{Convert.ToHexString(serialNumber)}\n" +
+            $"目标设备号：{deviceId}\n马达号：{motorNumber}\n" +
+            $"力矩：{torque}/15\n轮径：{deviceWheelMm:0.00} mm\n\n" +
+            "这会改写电机的绑定和初始化参数。确认执行？",
+            "确认绑定电机",
+            MessageBoxButtons.YesNo,
+            MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2);
+        if (answer != DialogResult.Yes)
+        {
+            return;
+        }
+
+        using var operation = CancellationTokenSource.CreateLinkedTokenSource(
+            lifetimeCancellation.Token);
+        operationCancellation = operation;
+        busy = true;
+        UpdateControlState();
+        var token = operation.Token;
+        try
+        {
+            workState.Text = $"绑定 SN {Convert.ToHexString(serialNumber)} → {deviceId}/{motorNumber}…";
+            var result = await BindMotorCoreAsync(
+                serialNumber,
+                deviceId,
+                motorNumber,
+                torque,
+                deviceWheelMm,
+                directionBit.Checked,
+                token);
+            workState.Text = result.Seen
+                ? $"绑定完成：设备号 {deviceId}，马达号 {motorNumber}。"
+                : $"参数已发送，但设备号 {deviceId} 暂未收到心跳。";
+            AddLog(workState.Text);
+        }
+        catch (OperationCanceledException)
+        {
+            AddLog("绑定已取消。");
+        }
+        catch (Exception exception)
+        {
+            AddLog($"绑定失败：{exception.Message}");
+            MessageBox.Show(this, exception.Message, "绑定失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        finally
+        {
+            busy = false;
+            operationCancellation = null;
+            UpdateControlState();
+        }
+    }
+
+    private async Task AutoBindAllAsync()
+    {
+        if (busy || !transport.IsConnected)
+        {
+            return;
+        }
+
+        var serialNumbers = serialNumberList.Items
+            .Cast<ListViewItem>()
+            .Select(item => item.Tag)
+            .OfType<byte[]>()
+            .ToList();
+        if (serialNumbers.Count == 0)
+        {
+            MessageBox.Show(this, "没有可绑定的 SN，请先扫描。", "未发现电机");
+            return;
+        }
+
+        if (!TryReadDouble(wheelDiameterMm, out var wheelMm) || wheelMm is <= 0 or > 655.35)
+        {
+            MessageBox.Show(this, "轮径必须在 0～655.35 mm 之间。", "参数错误");
+            return;
+        }
+
+        var firstDeviceId = (int)targetDeviceId.Value;
+        var firstMotorNumber = (int)targetMotorNumber.Value;
+        var lastDeviceId = firstDeviceId + serialNumbers.Count - 1;
+        var lastMotorNumber = firstMotorNumber + serialNumbers.Count - 1;
+        if (lastDeviceId > 255)
+        {
+            MessageBox.Show(
+                this,
+                $"共 {serialNumbers.Count} 台，从设备号 {firstDeviceId} 开始会超过 255。",
+                "设备号越界");
+            return;
+        }
+
+        if (lastMotorNumber > 15)
+        {
+            MessageBox.Show(
+                this,
+                $"共 {serialNumbers.Count} 台，从马达号 {firstMotorNumber} 开始会超过 15。",
+                "马达号越界");
+            return;
+        }
+
+        var preview = string.Join(
+            "\n",
+            serialNumbers.Select((sn, index) =>
+            {
+                var deviceId = firstDeviceId + index;
+                return $"{Convert.ToHexString(sn)} → 设备号 {deviceId} / " +
+                       $"马达号 {firstMotorNumber + index} / " +
+                       $"轮径 {GetWheelDiameterMmForSlot(deviceId, wheelMm):0.00} mm";
+            }));
+        var answer = MessageBox.Show(
+            this,
+            $"将自动绑定 {serialNumbers.Count} 台电机：\n\n{preview}\n\n" +
+            $"力矩等级：{torqueLevel.Value:0}/15\n\n" +
+            "这会改写所选 SN 对应电机的绑定和初始化参数。确认执行？",
+            "确认自动绑定全部电机",
+            MessageBoxButtons.YesNo,
+            MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2);
+        if (answer != DialogResult.Yes)
+        {
+            return;
+        }
+
+        using var operation = CancellationTokenSource.CreateLinkedTokenSource(
+            lifetimeCancellation.Token);
+        operationCancellation = operation;
+        busy = true;
+        UpdateControlState();
+        var token = operation.Token;
+        try
+        {
+            for (var index = 0; index < serialNumbers.Count; index++)
+            {
+                token.ThrowIfCancellationRequested();
+                var deviceId = firstDeviceId + index;
+                var motorNumber = firstMotorNumber + index;
+                var deviceWheelMm = GetWheelDiameterMmForSlot(deviceId, wheelMm);
+                workState.Text =
+                    $"自动绑定 {index + 1}/{serialNumbers.Count}：{deviceId}/{motorNumber}…";
+                var result = await BindMotorCoreAsync(
+                    serialNumbers[index],
+                    deviceId,
+                    motorNumber,
+                    (int)torqueLevel.Value,
+                    deviceWheelMm,
+                    directionBit.Checked,
+                    token);
+                if (!result.Seen)
+                {
+                    throw new InvalidOperationException(
+                        $"设备号 {deviceId} 参数已发送，但没有收到心跳或位置应答。");
+                }
+            }
+
+            deviceList.Items.Clear();
+            for (var index = 0; index < serialNumbers.Count; index++)
+            {
+                var deviceId = firstDeviceId + index;
+                var position = await QueryPositionAsync(deviceId, token);
+                AddOrUpdateDeviceItem(
+                    deviceId,
+                    heartbeat: true,
+                    position,
+                    ack: true,
+                    serialNumbers[index]);
+            }
+
+            workState.Text = $"自动绑定完成：{serialNumbers.Count} 台电机。";
+            AddLog(workState.Text);
+        }
+        catch (OperationCanceledException)
+        {
+            AddLog("自动绑定已取消。");
+        }
+        catch (Exception exception)
+        {
+            AddLog($"自动绑定失败：{exception.Message}");
+            MessageBox.Show(this, exception.Message, "自动绑定失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        finally
+        {
+            busy = false;
+            operationCancellation = null;
+            UpdateControlState();
+        }
+    }
+
+    private async Task<BindResult> BindMotorCoreAsync(
+        byte[] serialNumber,
+        int deviceId,
+        int motorNumber,
+        int torque,
+        double wheelMm,
+        bool useDirectionBit,
+        CancellationToken token)
+    {
+        var wheelHundredths = checked((ushort)Math.Round(
+            wheelMm * 100,
+            MidpointRounding.AwayFromZero));
+        await SendAsync(MotorProtocol.BuildBindDevice(serialNumber, deviceId), true, token);
+        await SendAsync(
+            MotorProtocol.BuildTorqueConfiguration(
+                deviceId,
+                torque,
+                motorNumber,
+                useDirectionBit),
+            true,
+            token);
+        await Task.Delay(80, token);
+        for (var index = 0; index < 3; index++)
+        {
+            await SendAsync(
+                MotorProtocol.BuildWheelDiameter(deviceId, wheelHundredths),
+                true,
+                token);
+            await Task.Delay(20, token);
+        }
+
+        var seen = await WaitForMotorAsync(deviceId, token);
+        var position = await QueryPositionAsync(deviceId, token);
+        var ackStart = FrameCount();
+        var speedText = IsConveyorSlot(deviceId)
+            ? conveyorSpeedMetersPerSecond.Text
+            : speedMetersPerSecond.Text;
+        var accelerationText = IsConveyorSlot(deviceId)
+            ? conveyorAccelerationMetersPerSecond2.Text
+            : accelerationMetersPerSecond2.Text;
+        await SendAsync(
+            MotorProtocol.BuildSpeed(
+                ParseMetersPerSecondToProtocol(speedText, "速度"),
+                deviceId,
+                ByteOrderMode.LittleEndian),
+            true,
+            token);
+        await SendAsync(
+            MotorProtocol.BuildAcceleration(
+                ParseMetersPerSecondToProtocol(accelerationText, "加速度"),
+                deviceId,
+                ByteOrderMode.LittleEndian),
+            true,
+            token);
+        await Task.Delay(160, token);
+        var ack = FramesSince(ackStart).Any(frame =>
+            frame.Id == MotorProtocol.AckId &&
+            frame.Data.Length >= 3 &&
+            frame.Data[2] == deviceId);
+
+        serialNumberToDevice[Convert.ToHexString(serialNumber)] = deviceId;
+        motorNumberByDevice[deviceId] = motorNumber;
+        AddOrUpdateDeviceItem(deviceId, seen, position, ack, serialNumber);
+        foreach (ListViewItem item in serialNumberList.Items)
+        {
+            if (item.Tag is byte[] itemSn &&
+                itemSn.AsSpan().SequenceEqual(serialNumber))
+            {
+                item.SubItems[1].Text = deviceId.ToString(CultureInfo.InvariantCulture);
+                item.SubItems[2].Text = seen ? "已绑定并应答" : "已绑定，待复查";
+            }
+        }
+
+        return new BindResult(seen, position, ack);
+    }
+
+    private async Task InitializeMotorsAsync()
+    {
+        if (busy || !transport.IsConnected)
+        {
+            MessageBox.Show(this, "请先连接 CANable2。", "尚未连接");
+            return;
+        }
+
+        if (!TryReadPositiveDouble(speedMetersPerSecond, out var speedMetersPerSecondValue) ||
+            !TryReadPositiveDouble(accelerationMetersPerSecond2, out var accelerationMetersPerSecond2Value) ||
+            !TryReadPositiveDouble(
+                conveyorSpeedMetersPerSecond,
+                out var conveyorSpeedMetersPerSecondValue) ||
+            !TryReadPositiveDouble(
+                conveyorAccelerationMetersPerSecond2,
+                out var conveyorAccelerationMetersPerSecond2Value) ||
+            !TryReadPositiveDouble(wheelDiameterMm, out var wheelMm) ||
+            wheelMm > 655.35)
+        {
+            MessageBox.Show(
+                this,
+                "传送带及其余电机的速度、加速度和轮径必须是有效正数，" +
+                "轮径不能超过 655.35 mm。",
+                "参数错误");
+            return;
+        }
+
+        SaveParameters();
+        if (MessageBox.Show(
+                this,
+                "将初始化固定设备号 1～5：\n" +
+                $"力矩：{torqueLevel.Value:0}/15\n" +
+                $"其余电机速度：" +
+                $"{speedMetersPerSecondValue:0.####} m/s\n" +
+                $"其余电机加速度：" +
+                $"{accelerationMetersPerSecond2Value:0.####} m/s²\n" +
+                $"传送带速度：" +
+                $"{conveyorSpeedMetersPerSecondValue:0.####} m/s\n" +
+                $"传送带加速度：" +
+                $"{conveyorAccelerationMetersPerSecond2Value:0.####} m/s²\n" +
+                $"普通电机轮径：{wheelMm:0.00} mm\n" +
+                $"旋转机械臂轮径：" +
+                $"{RotatingArmKinematics.WheelDiameterMillimeters:0.00} mm\n" +
+                $"旋转机械臂减速比：{RotatingArmKinematics.GearRatio:0.###}:1\n\n" +
+                "初始化只写参数、使能并查询位置，不会主动发送运动目标。确认继续？",
+                "初始化固定电机",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        using var operation = CancellationTokenSource.CreateLinkedTokenSource(
+            lifetimeCancellation.Token);
+        operationCancellation = operation;
+        busy = true;
+        initialized = false;
+        initialPositionPreset = false;
+        UpdateControlState();
+        var speed = checked((uint)Math.Round(
+            speedMetersPerSecondValue * 10000.0,
+            MidpointRounding.AwayFromZero));
+        var acceleration = checked((uint)Math.Round(
+            accelerationMetersPerSecond2Value * 10000.0,
+            MidpointRounding.AwayFromZero));
+        var conveyorSpeed = checked((uint)Math.Round(
+            conveyorSpeedMetersPerSecondValue * 10000.0,
+            MidpointRounding.AwayFromZero));
+        var conveyorAcceleration = checked((uint)Math.Round(
+            conveyorAccelerationMetersPerSecond2Value * 10000.0,
+            MidpointRounding.AwayFromZero));
+        var configuredCount = 0;
+        try
+        {
+            await TryReleaseAllAsync(log: false);
+            for (var deviceId = ScanIdStart;
+                 deviceId <= ScanIdEnd;
+                 deviceId++)
+            {
+                operation.Token.ThrowIfCancellationRequested();
+                workState.Text = $"初始化固定电机 {deviceId}/{ScanIdEnd}…";
+                var before = await QueryPositionAsync(deviceId, operation.Token);
+                if (before is null)
+                {
+                    AddLog(
+                        $"设备号 {deviceId} 暂无位置应答，" +
+                        "继续下发初始化参数，随后再次查询位置。");
+                }
+
+                var motorNumber = motorNumberByDevice.TryGetValue(
+                    deviceId,
+                    out var knownMotorNumber)
+                    ? knownMotorNumber
+                    : Math.Clamp(deviceId, 0, 15);
+                motorNumberByDevice[deviceId] = motorNumber;
+                var wheelHundredths = GetWheelHundredthsForSlot(
+                    deviceId,
+                    wheelMm);
+                await SendAsync(
+                    MotorProtocol.BuildTorqueConfiguration(
+                        deviceId,
+                        (int)torqueLevel.Value,
+                        motorNumber,
+                        directionBit.Checked),
+                    true,
+                    operation.Token);
+                await Task.Delay(80, operation.Token);
+                for (var repeat = 0; repeat < 3; repeat++)
+                {
+                    await SendAsync(
+                        MotorProtocol.BuildWheelDiameter(
+                            deviceId,
+                            wheelHundredths),
+                        true,
+                        operation.Token);
+                    await Task.Delay(20, operation.Token);
+                }
+
+                await SendAsync(
+                    MotorProtocol.BuildSpeed(
+                        IsConveyorSlot(deviceId)
+                            ? conveyorSpeed
+                            : speed,
+                        deviceId,
+                        ByteOrderMode.LittleEndian),
+                    true,
+                    operation.Token);
+                await SendAsync(
+                    MotorProtocol.BuildAcceleration(
+                        IsConveyorSlot(deviceId)
+                            ? conveyorAcceleration
+                            : acceleration,
+                        deviceId,
+                        ByteOrderMode.LittleEndian),
+                    true,
+                    operation.Token);
+                await SendAsync(
+                    MotorProtocol.BuildEnable(deviceId, true),
+                    true,
+                    operation.Token);
+                await Task.Delay(100, operation.Token);
+                var after = await QueryPositionAsync(
+                    deviceId,
+                    operation.Token);
+                if (after is null)
+                {
+                    AddLog(
+                        $"设备号 {deviceId} 参数已发送，" +
+                        "但仍没有位置应答；请检查该控制器供电和 CAN 接线。");
+                    continue;
+                }
+
+                AddOrUpdateDeviceItem(
+                    deviceId,
+                    heartbeat: true,
+                    position: after,
+                    ack: true);
+                configuredCount++;
+                AddLog(
+                    $"设备号 {deviceId} 初始化完成：力矩 {torqueLevel.Value:0}/15，" +
+                    $"马达号 {motorNumber}，" +
+                    $"速度 {(IsConveyorSlot(deviceId) ? conveyorSpeed : speed) / 10000.0:0.####} m/s，" +
+                    $"加速度 {(IsConveyorSlot(deviceId) ? conveyorAcceleration : acceleration) / 10000.0:0.####} m/s²，" +
+                    $"位置 {after}。");
+            }
+
+            if (configuredCount == 0)
+            {
+                throw new InvalidOperationException(
+                    "固定设备号 1～5 均没有位置反馈，无法初始化。");
+            }
+
+            initialized = true;
+            RefreshMotorCards();
+            workState.Text =
+                $"初始化完成：{configuredCount}/5 台电机可直接运动。";
+            AddLog(workState.Text);
+            SaveParameters();
+        }
+        catch (OperationCanceledException)
+        {
+            AddLog("固定电机初始化已取消。");
+        }
+        catch (Exception exception)
+        {
+            AddLog($"固定电机初始化失败：{exception.Message}");
+            MessageBox.Show(
+                this,
+                exception.Message,
+                "初始化失败",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error);
+        }
+        finally
+        {
+            busy = false;
+            operationCancellation = null;
+            UpdateControlState();
+        }
+    }
+
+    private async Task TakeGoodsAsync()
+    {
+        if (!transport.IsConnected)
+        {
+            MessageBox.Show(this, "请先连接 CANable2。", "尚未连接");
+            return;
+        }
+
+        if (busy)
+        {
+            workState.Text = "当前已有任务正在运行，请等待结束或点击“停止并释放”。";
+            return;
+        }
+
+        if (!initialized)
+        {
+            MessageBox.Show(
+                this,
+                "请先点击“初始化电机”，并确认五台电机都有在线反馈。",
+                "尚未初始化电机");
+            return;
+        }
+
+        if (!initialPositionPreset)
+        {
+            MessageBox.Show(
+                this,
+                "请先把机械臂放到初始化位置，再点击“初始化位置”。" +
+                "\n一键取货会用绝对位置 0 返回该初始点。",
+                "尚未初始化位置");
+            return;
+        }
+
+        var requiredDeviceIds = new[]
+        {
+            RightConveyorDeviceId,
+            MovingArmDeviceId,
+            LeftConveyorDeviceId,
+            GripperDeviceId,
+            RotatingArmDeviceId
+        };
+        var activeDeviceIds = GetActiveDeviceIds();
+        var missingDeviceIds = requiredDeviceIds
+            .Where(deviceId => !activeDeviceIds.Contains(deviceId))
+            .ToArray();
+        if (missingDeviceIds.Length > 0)
+        {
+            MessageBox.Show(
+                this,
+                "以下电机没有在线反馈，不能执行一键取货：\n" +
+                string.Join(
+                    "、",
+                    missingDeviceIds.Select(deviceId =>
+                        $"设备号 {deviceId}")),
+                "电机不完整");
+            return;
+        }
+
+        if (!string.Equals(
+                gripperState,
+                GripperRetractedState,
+                StringComparison.Ordinal))
+        {
+            MessageBox.Show(
+                this,
+                $"当前记录的钩爪状态为“{gripperState}”。" +
+                "请先把钩爪收回到初始状态。",
+                "钩爪未收回");
+            return;
+        }
+
+        if (!TryReadQuickTaskMotionParameters(
+                out var speed,
+                out var acceleration,
+                out var conveyorSpeed,
+                out var conveyorAcceleration,
+                out var wheelHundredths,
+                out var speedMillimetersPerSecond))
+        {
+            return;
+        }
+
+        var rotationSpeed = speed > uint.MaxValue / 5
+            ? uint.MaxValue
+            : speed * 5;
+        var rotationAcceleration =
+            acceleration > uint.MaxValue / 5
+                ? uint.MaxValue
+                : acceleration * 5;
+        if (MessageBox.Show(
+                this,
+                "将按以下顺序自动执行：\n" +
+                $"1. 前方 TOF 按 {PickupFrontDistanceMm:0.0} mm " +
+                $"计算运动，最终小于 " +
+                $"{PickupFrontMaximumDistanceMm:0.0} mm 即通过\n" +
+                "2. 钩爪伸出\n" +
+                "3. 移动机械臂绝对回零，不撞后方挡板\n" +
+                "4. 钩爪收回\n" +
+                "5. 旋转机械臂至 -90°\n" +
+                "6. 读取左侧 TOF，计算“当前距离 - " +
+                $"{PickupLeftStopDistanceMm:0.0} mm”\n" +
+                "7. 按手动传送带逻辑完成货物移动，" +
+                $"目标 TOF ≤ " +
+                $"{PickupLeftStopDistanceMm:0.0} mm 后停止\n\n" +
+                $"其余电机速度：{speed / 10000.0:0.####} m/s\n" +
+                $"旋转速度：{rotationSpeed / 10000.0:0.####} m/s（5 倍）\n" +
+                $"其余电机加速度：" +
+                $"{acceleration / 10000.0:0.####} m/s²\n" +
+                $"旋转加速度：{rotationAcceleration / 10000.0:0.####} m/s²（5 倍）\n" +
+                $"传送带速度：{conveyorSpeed / 10000.0:0.####} m/s\n" +
+                $"传送带加速度：" +
+                $"{conveyorAcceleration / 10000.0:0.####} m/s²\n" +
+                $"力矩：{torqueLevel.Value:0}/15\n\n" +
+                "启动后五台电机将一直保持使能。\n" +
+                "请确认路径无人、无障碍物，并保持“停止并释放”可操作。确认开始？",
+                "一键取货",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        using var operation = CancellationTokenSource.CreateLinkedTokenSource(
+            lifetimeCancellation.Token);
+        operationCancellation = operation;
+        busy = true;
+        UpdateControlState();
+
+        var completed = false;
+        try
+        {
+            workState.Text = "一键取货：检查前方 TOF…";
+            var initialFront = await RequestFreshTofMeasurementAsync(
+                tofFrontBackDeviceId,
+                operation.Token);
+            if (initialFront is not { Valid: true })
+            {
+                throw new InvalidOperationException(
+                    $"前方 TOF 0x{tofFrontBackDeviceId:X2} 没有有效测距。");
+            }
+
+            var movingArmPosition = await QueryPositionAsync(
+                MovingArmDeviceId,
+                operation.Token)
+                ?? throw new InvalidOperationException(
+                    "移动机械臂没有位置反馈。");
+            if (Math.Abs(movingArmPosition) > PositionTolerance * 2)
+            {
+                throw new InvalidOperationException(
+                    $"移动机械臂当前位置为 {movingArmPosition}，" +
+                    "不在初始化位置附近，请先手动回零。");
+            }
+
+            var rotatingArmPosition = await QueryPositionAsync(
+                RotatingArmDeviceId,
+                operation.Token)
+                ?? throw new InvalidOperationException(
+                    "旋转机械臂没有位置反馈。");
+            var rotatingArmAngle =
+                RotatingArmKinematics.CountsToOutputAngle(
+                    rotatingArmPosition);
+            if (Math.Abs(rotatingArmAngle) > 2.0)
+            {
+                throw new InvalidOperationException(
+                    $"旋转机械臂当前输出角度为 " +
+                    $"{rotatingArmAngle:+0.0;-0.0;0.0}°，" +
+                    "请先回到初始化朝向。");
+            }
+
+            workState.Text = "一键取货：使能全部五台电机…";
+            await EnableAllQuickTaskMotorsAsync(
+                speed,
+                rotationSpeed,
+                acceleration,
+                rotationAcceleration,
+                conveyorSpeed,
+                conveyorAcceleration,
+                wheelHundredths,
+                operation.Token);
+
+            AddLog(
+                $"一键取货开始：前方起始距离 " +
+                $"{initialFront.DistanceMillimeters:0.0} mm，" +
+                $"最终成功阈值小于 " +
+                $"{PickupFrontMaximumDistanceMm:0.0} mm；" +
+                "五轴保持使能。");
+
+            await MoveMovingArmToFrontDistanceAsync(
+                PickupFrontDistanceMm,
+                speed,
+                acceleration,
+                wheelHundredths,
+                speedMillimetersPerSecond,
+                operation.Token);
+
+            workState.Text = "一键取货：伸出钩爪…";
+            await MoveGripperStateAsync(
+                extend: true,
+                speed,
+                acceleration,
+                wheelHundredths,
+                operation.Token);
+
+            workState.Text = "一键取货：移动机械臂绝对回零…";
+            await ReturnMovingArmToInitialPositionAsync(
+                speed,
+                acceleration,
+                wheelHundredths,
+                operation.Token);
+
+            workState.Text = "一键取货：收回钩爪…";
+            await MoveGripperStateAsync(
+                extend: false,
+                speed,
+                acceleration,
+                wheelHundredths,
+                operation.Token);
+
+            workState.Text = "一键取货：旋转机械臂至 -90°…";
+            await RotateArmToOutputAngleAsync(
+                -90.0,
+                rotationSpeed,
+                rotationAcceleration,
+                operation.Token);
+
+            workState.Text = "一键取货：传送带同步送料…";
+            await RunConveyorsUntilLeftDistanceAsync(
+                PickupLeftStopDistanceMm,
+                conveyorSpeed,
+                conveyorAcceleration,
+                wheelHundredths,
+                operation.Token);
+
+            completed = true;
+            workState.Text =
+                $"一键取货完成：前方测距小于 " +
+                $"{PickupFrontMaximumDistanceMm:0.0} mm，" +
+                $"左侧最终不大于 " +
+                $"{PickupLeftStopDistanceMm:0.0} mm；五轴保持使能。";
+            AddLog(workState.Text);
+        }
+        catch (OperationCanceledException)
+        {
+            workState.Text = "一键取货已取消，正在停止并释放电机。";
+            AddLog(workState.Text);
+        }
+        catch (Exception exception)
+        {
+            workState.Text = $"一键取货失败：{exception.Message}";
+            AddLog(workState.Text);
+        }
+        finally
+        {
+            if (!completed)
+            {
+                await TryStopQuickTaskMotorsAsync();
+            }
+
+            busy = false;
+            operationCancellation = null;
+            UpdateControlState();
+        }
+    }
+
+    private async Task DeliverGoodsAsync()
+    {
+        if (!transport.IsConnected)
+        {
+            MessageBox.Show(this, "请先连接 CANable2。", "尚未连接");
+            return;
+        }
+
+        if (busy)
+        {
+            workState.Text =
+                "当前已有任务正在运行，请等待结束或点击“停止并释放”。";
+            return;
+        }
+
+        if (!initialized)
+        {
+            MessageBox.Show(
+                this,
+                "请先点击“初始化电机”，并确认五台电机都有在线反馈。",
+                "尚未初始化电机");
+            return;
+        }
+
+        if (!initialPositionPreset)
+        {
+            MessageBox.Show(
+                this,
+                "一键送货从一件取货完成后的状态开始，并会在最后返回位置 0。" +
+                "\n请先把机械臂放到初始化位置，再点击“初始化位置”。",
+                "尚未初始化位置");
+            return;
+        }
+
+        var requiredDeviceIds = new[]
+        {
+            RightConveyorDeviceId,
+            MovingArmDeviceId,
+            LeftConveyorDeviceId,
+            GripperDeviceId,
+            RotatingArmDeviceId
+        };
+        var activeDeviceIds = GetActiveDeviceIds();
+        var missingDeviceIds = requiredDeviceIds
+            .Where(deviceId => !activeDeviceIds.Contains(deviceId))
+            .ToArray();
+        if (missingDeviceIds.Length > 0)
+        {
+            MessageBox.Show(
+                this,
+                "以下电机没有在线反馈，不能执行一键送货：\n" +
+                string.Join(
+                    "、",
+                    missingDeviceIds.Select(deviceId =>
+                        $"设备号 {deviceId}")),
+                "电机不完整");
+            return;
+        }
+
+        if (!string.Equals(
+                gripperState,
+                GripperRetractedState,
+                StringComparison.Ordinal))
+        {
+            MessageBox.Show(
+                this,
+                $"当前记录的钩爪状态为“{gripperState}”。" +
+                "一键送货要求取货结束时的钩爪收回状态。",
+                "钩爪未收回");
+            return;
+        }
+
+        if (!TryReadQuickTaskMotionParameters(
+                out var speed,
+                out var acceleration,
+                out var conveyorSpeed,
+                out var conveyorAcceleration,
+                out var wheelHundredths,
+                out _))
+        {
+            return;
+        }
+
+        var rotationSpeed = speed > uint.MaxValue / 5
+            ? uint.MaxValue
+            : speed * 5;
+        var rotationAcceleration =
+            acceleration > uint.MaxValue / 5
+                ? uint.MaxValue
+                : acceleration * 5;
+        if (MessageBox.Show(
+                this,
+                "一键送货要求机械臂处于取货完成姿态：" +
+                "移动臂位置 0、旋转臂 -90°、钩爪收回。\n\n" +
+                "将按以下顺序自动执行：\n" +
+                "1. 读取左侧 TOF，货物始终运行 " +
+                $"{DeliveryLeftTargetDistanceMm:0.0} mm - 初始距离，" +
+                $"最终小于 {DeliveryLeftMaximumDistanceMm:0.0} mm 即通过\n" +
+                $"2. 旋转机械臂至 {DeliveryRotatingArmEndAngleDegrees:0.0}°\n" +
+                $"3. 前方 TOF 按 {PickupFrontDistanceMm:0.0} mm " +
+                $"计算运动，最终小于 " +
+                $"{PickupFrontMaximumDistanceMm:0.0} mm 即通过\n" +
+                "4. 钩爪伸出\n" +
+                "5. 移动机械臂持续向前，编码器连续 " +
+                $"{DeliveryBarrierStallDuration.TotalSeconds:0.0} s " +
+                "无位移即判定到达挡板\n" +
+                "6. 钩爪收回\n" +
+                "7. 移动机械臂绝对回到位置 0\n\n" +
+                $"其余电机速度：{speed / 10000.0:0.####} m/s\n" +
+                $"旋转速度：{rotationSpeed / 10000.0:0.####} m/s（5 倍）\n" +
+                $"其余电机加速度：" +
+                $"{acceleration / 10000.0:0.####} m/s²\n" +
+                $"旋转加速度：{rotationAcceleration / 10000.0:0.####} m/s²（5 倍）\n" +
+                $"传送带速度：{conveyorSpeed / 10000.0:0.####} m/s\n" +
+                $"传送带加速度：" +
+                $"{conveyorAcceleration / 10000.0:0.####} m/s²\n" +
+                $"力矩：{torqueLevel.Value:0}/15\n\n" +
+                "启动后五台电机将一直保持使能。\n" +
+                "请确认路径无人、无障碍物，并保持“停止并释放”可操作。确认开始？",
+                "一键送货",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        using var operation = CancellationTokenSource.CreateLinkedTokenSource(
+            lifetimeCancellation.Token);
+        operationCancellation = operation;
+        busy = true;
+        UpdateControlState();
+
+        var completed = false;
+        try
+        {
+            workState.Text = "一键送货：检查取货完成姿态…";
+            var movingArmPosition = await QueryPositionAsync(
+                MovingArmDeviceId,
+                operation.Token)
+                ?? throw new InvalidOperationException(
+                    "移动机械臂没有位置反馈。");
+            if (Math.Abs(movingArmPosition) > PositionTolerance * 2)
+            {
+                throw new InvalidOperationException(
+                    $"移动机械臂当前位置为 {movingArmPosition}，" +
+                    "不是取货完成后的位置 0。");
+            }
+
+            var rotatingArmPosition = await QueryPositionAsync(
+                RotatingArmDeviceId,
+                operation.Token)
+                ?? throw new InvalidOperationException(
+                    "旋转机械臂没有位置反馈。");
+            var rotatingArmAngle =
+                RotatingArmKinematics.CountsToOutputAngle(
+                    rotatingArmPosition);
+            if (Math.Abs(rotatingArmAngle + 90.0) > 2.0)
+            {
+                throw new InvalidOperationException(
+                    $"旋转机械臂当前输出角度为 " +
+                    $"{rotatingArmAngle:+0.0;-0.0;0.0}°，" +
+                    "不是取货完成后的 -90°。");
+            }
+
+            workState.Text = "一键送货：使能全部五台电机…";
+            await EnableAllQuickTaskMotorsAsync(
+                speed,
+                rotationSpeed,
+                acceleration,
+                rotationAcceleration,
+                conveyorSpeed,
+                conveyorAcceleration,
+                wheelHundredths,
+                operation.Token);
+
+            workState.Text = "一键送货：传送带调整左侧距离…";
+            await RunDeliveryConveyorsAndVerifyAsync(
+                conveyorSpeed,
+                conveyorAcceleration,
+                wheelHundredths,
+                operation.Token);
+
+            workState.Text =
+                $"一键送货：旋转机械臂至 " +
+                $"{DeliveryRotatingArmEndAngleDegrees:0.0}°…";
+            await RotateArmToOutputAngleAsync(
+                DeliveryRotatingArmEndAngleDegrees,
+                rotationSpeed,
+                rotationAcceleration,
+                operation.Token);
+
+            workState.Text = "一键送货：移动机械臂接近前方目标…";
+            await MoveMovingArmToFrontDistanceAsync(
+                PickupFrontDistanceMm,
+                speed,
+                acceleration,
+                wheelHundredths,
+                speed / 10.0,
+                operation.Token);
+
+            workState.Text = "一键送货：伸出钩爪…";
+            await MoveGripperStateAsync(
+                extend: true,
+                speed,
+                acceleration,
+                wheelHundredths,
+                operation.Token);
+
+            workState.Text = "一键送货：向前运行直至碰到挡板…";
+            await MoveMovingArmUntilBarrierAsync(
+                speed,
+                acceleration,
+                wheelHundredths,
+                operation.Token);
+
+            workState.Text = "一键送货：收回钩爪…";
+            await MoveGripperStateAsync(
+                extend: false,
+                speed,
+                acceleration,
+                wheelHundredths,
+                operation.Token);
+
+            workState.Text = "一键送货：清除挡板堵转并重新使能移动臂…";
+            await ResetMovingArmAfterBarrierAsync(
+                speed,
+                acceleration,
+                wheelHundredths,
+                operation.Token);
+
+            workState.Text = "一键送货：移动机械臂后退至位置 0…";
+            await ReturnMovingArmToInitialPositionAsync(
+                speed,
+                acceleration,
+                wheelHundredths,
+                operation.Token,
+                targetType: MotorProtocol.HomeTarget);
+
+            completed = true;
+            workState.Text =
+                $"一键送货完成：左侧距离小于 " +
+                $"{DeliveryLeftMaximumDistanceMm:0.0} mm，" +
+                $"前方距离小于 " +
+                $"{PickupFrontMaximumDistanceMm:0.0} mm，" +
+                "已到达挡板并返回位置 0；五轴保持使能。";
+            AddLog(workState.Text);
+        }
+        catch (OperationCanceledException)
+        {
+            workState.Text = "一键送货已取消，正在停止并释放电机。";
+            AddLog(workState.Text);
+        }
+        catch (Exception exception)
+        {
+            workState.Text = $"一键送货失败：{exception.Message}";
+            AddLog(workState.Text);
+        }
+        finally
+        {
+            if (!completed)
+            {
+                await TryStopQuickTaskMotorsAsync();
+            }
+
+            busy = false;
+            operationCancellation = null;
+            UpdateControlState();
+        }
+    }
+
+    private bool TryReadQuickTaskMotionParameters(
+        out uint speed,
+        out uint acceleration,
+        out uint conveyorSpeed,
+        out uint conveyorAcceleration,
+        out ushort wheelHundredths,
+        out double speedMillimetersPerSecond)
+    {
+        speed = 0;
+        acceleration = 0;
+        conveyorSpeed = 0;
+        conveyorAcceleration = 0;
+        wheelHundredths = 0;
+        speedMillimetersPerSecond = 0;
+        if (!TryReadPositiveDouble(
+                speedMetersPerSecond,
+                out var speedMetersPerSecondValue) ||
+            !TryReadPositiveDouble(
+                accelerationMetersPerSecond2,
+                out var accelerationMetersPerSecond2Value) ||
+            !TryReadPositiveDouble(
+                conveyorSpeedMetersPerSecond,
+                out var conveyorSpeedMetersPerSecondValue) ||
+            !TryReadPositiveDouble(
+                conveyorAccelerationMetersPerSecond2,
+                out var conveyorAccelerationMetersPerSecond2Value) ||
+            !TryReadPositiveDouble(wheelDiameterMm, out var wheelMm) ||
+            wheelMm > 655.35)
+        {
+            MessageBox.Show(
+                this,
+                "传送带及其余电机的速度、加速度和轮径必须是有效正数，" +
+                "轮径不能超过 655.35 mm。",
+                "快捷任务参数错误");
+            return false;
+        }
+
+        speed = checked((uint)Math.Round(
+            speedMetersPerSecondValue * 10000.0,
+            MidpointRounding.AwayFromZero));
+        acceleration = checked((uint)Math.Round(
+            accelerationMetersPerSecond2Value * 10000.0,
+            MidpointRounding.AwayFromZero));
+        conveyorSpeed = checked((uint)Math.Round(
+            conveyorSpeedMetersPerSecondValue * 10000.0,
+            MidpointRounding.AwayFromZero));
+        conveyorAcceleration = checked((uint)Math.Round(
+            conveyorAccelerationMetersPerSecond2Value * 10000.0,
+            MidpointRounding.AwayFromZero));
+        wheelHundredths = GetWheelHundredthsForSlot(
+            MovingArmDeviceId,
+            wheelMm);
+        speedMillimetersPerSecond = speed / 10.0;
+        return true;
+    }
+
+    private async Task RunDeliveryConveyorsAndVerifyAsync(
+        uint speed,
+        uint acceleration,
+        ushort wheelHundredths,
+        CancellationToken token)
+    {
+        var initial = await RequestFreshTofMeasurementAsync(
+            tofLeftDeviceId,
+            token);
+        if (initial is not { Valid: true })
+        {
+            throw new InvalidOperationException(
+                $"左侧 TOF 0x{tofLeftDeviceId:X2} 没有有效测距，" +
+                "不能开始一键送货。");
+        }
+
+        var initialDistanceMm = initial.DistanceMillimeters;
+        var cargoTravelMm =
+            DeliveryLeftTargetDistanceMm - initialDistanceMm;
+        AddLog(
+            $"一键送货传送带距离：{DeliveryLeftTargetDistanceMm:0.0} mm - " +
+            $"初始 {initialDistanceMm:0.0} mm = 货物运行 " +
+            $"{cargoTravelMm:+0.0;-0.0;0.0} mm。");
+        workState.Text =
+            $"一键送货：传送带货物运行 " +
+            $"{cargoTravelMm:+0.0;-0.0;0.0} mm，" +
+            $"目标 {DeliveryLeftTargetDistanceMm:0.0} mm";
+
+        if (Math.Abs(cargoTravelMm) > ConveyorDistanceToleranceMm)
+        {
+            await MoveConveyorPairByLeftTofAsync(
+                cargoTravelMm / 10.0,
+                speed,
+                acceleration,
+                wheelHundredths,
+                token,
+                releaseWhenFinished: false,
+                singlePass: true);
+        }
+
+        var final = await RequestFreshTofMeasurementAsync(
+            tofLeftDeviceId,
+            token);
+        if (final is not { Valid: true })
+        {
+            throw new TimeoutException(
+                "送货传送带停止后没有有效的左侧 TOF 数据。");
+        }
+
+        AddLog(
+            $"一键送货传送带完成：左侧 TOF " +
+            $"{final.DistanceMillimeters:0.0} mm，" +
+            $"目标 {DeliveryLeftTargetDistanceMm:0.0} mm，" +
+            $"成功阈值小于 " +
+            $"{DeliveryLeftMaximumDistanceMm:0.0} mm。");
+        if (final.DistanceMillimeters >=
+            DeliveryLeftMaximumDistanceMm)
+        {
+            throw new InvalidOperationException(
+                $"货物停止后左侧 TOF 为 " +
+                $"{final.DistanceMillimeters:0.0} mm，" +
+                $"未小于送货成功阈值 " +
+                $"{DeliveryLeftMaximumDistanceMm:0.0} mm。");
+        }
+    }
+
+    private async Task MoveMovingArmUntilBarrierAsync(
+        uint speed,
+        uint acceleration,
+        ushort wheelHundredths,
+        CancellationToken token)
+    {
+        _ = wheelHundredths;
+        var startPosition = await QueryPositionAsync(
+            MovingArmDeviceId,
+            token)
+            ?? throw new InvalidOperationException(
+                "移动机械臂没有位置反馈，不能执行碰挡板动作。");
+        var runwayCounts = BuildQuickTaskRelativeTarget(
+            MovingArmDeviceId,
+            interfaceDirection: 1,
+            DeliveryBarrierRunwayMm);
+        var targetPosition = checked(startPosition + runwayCounts);
+        var speedMillimetersPerSecond = Math.Max(1.0, speed / 10.0);
+        var accelerationMillimetersPerSecond2 = Math.Max(
+            1.0,
+            acceleration / 10.0);
+        var timeout = TimeSpan.FromSeconds(
+            Math.Clamp(
+                DeliveryBarrierRunwayMm /
+                speedMillimetersPerSecond +
+                speedMillimetersPerSecond /
+                accelerationMillimetersPerSecond2 +
+                12.0,
+                15.0,
+                180.0));
+        var startedAt = DateTimeOffset.Now;
+        var lastObservedPosition = startPosition;
+        var lastPositionChangeAt = startedAt;
+        var lastPositionFeedbackAt = startedAt;
+        var movedForward = false;
+
+        AddLog(
+            $"碰挡板检测开始：起点 {startPosition}，" +
+            $"向前运行目标 {targetPosition}，" +
+            $"位移连续 {DeliveryBarrierStallDuration.TotalSeconds:0.0} s " +
+            "不超过 2 计数即判定到位。");
+        await SendAsync(
+            MotorProtocol.BuildTargetPosition(
+                runwayCounts,
+                MovingArmDeviceId,
+                MotorProtocol.RelativeTarget,
+                ByteOrderMode.LittleEndian),
+            true,
+            token);
+
+        try
+        {
+            while (DateTimeOffset.Now - startedAt < timeout)
+            {
+                token.ThrowIfCancellationRequested();
+                await Task.Delay(100, token);
+                var position = await QueryPositionAsync(
+                    MovingArmDeviceId,
+                    token);
+                var sampledAt = DateTimeOffset.Now;
+                if (position is not int value)
+                {
+                    if (sampledAt - lastPositionFeedbackAt >
+                        TimeSpan.FromMilliseconds(800))
+                    {
+                        throw new TimeoutException(
+                            "移动机械臂在碰挡板检测中失去位置反馈。");
+                    }
+
+                    continue;
+                }
+
+                lastPositionFeedbackAt = sampledAt;
+                UpdateDevicePosition(MovingArmDeviceId, value);
+                var forwardTravel = runwayCounts > 0
+                    ? value - startPosition
+                    : startPosition - value;
+                if (forwardTravel >= PositionTolerance)
+                {
+                    movedForward = true;
+                }
+
+                if (Math.Abs(value - lastObservedPosition) > 2)
+                {
+                    lastObservedPosition = value;
+                    lastPositionChangeAt = sampledAt;
+                }
+                else if (movedForward &&
+                         sampledAt - lastPositionChangeAt >=
+                         DeliveryBarrierStallDuration)
+                {
+                    workState.Text =
+                        "一键送货：检测到挡板，机械臂停止前进";
+                    AddLog(
+                        $"移动机械臂在位置 {value} 检测到持续 " +
+                        $"{DeliveryBarrierStallDuration.TotalSeconds:0.0} s " +
+                        "无位移，按碰到挡板处理。");
+                    return;
+                }
+
+                var targetReached = runwayCounts > 0
+                    ? value >= targetPosition - PositionTolerance
+                    : value <= targetPosition + PositionTolerance;
+                if (targetReached)
+                {
+                    throw new InvalidOperationException(
+                        $"移动机械臂运行完 {DeliveryBarrierRunwayMm:0.0} mm " +
+                        $"仍未检测到挡板，当前位置 {value}。");
+                }
+            }
+        }
+        finally
+        {
+            try
+            {
+                if (transport.IsConnected)
+                {
+                    await SendAsync(
+                        MotorProtocol.BuildTargetPosition(
+                            0,
+                            MovingArmDeviceId,
+                            MotorProtocol.RelativeTarget,
+                            ByteOrderMode.LittleEndian),
+                        true,
+                        CancellationToken.None);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        throw new TimeoutException(
+            $"移动机械臂在 {timeout.TotalSeconds:0.0} s 内未检测到挡板。");
+    }
+
+    private async Task ResetMovingArmAfterBarrierAsync(
+        uint speed,
+        uint acceleration,
+        ushort wheelHundredths,
+        CancellationToken token)
+    {
+        await SendAsync(
+            MotorProtocol.BuildEnable(MovingArmDeviceId, enable: false),
+            true,
+            token);
+        await Task.Delay(180, token);
+        await ConfigureAxisForQuickTaskAsync(
+            MovingArmDeviceId,
+            speed,
+            acceleration,
+            wheelHundredths,
+            token);
+        AddLog(
+            "移动机械臂已释放并重新使能，准备从挡板位置绝对回零。");
+    }
+
+    private async Task MoveMovingArmToFrontDistanceAsync(
+        double targetDistanceMm,
+        uint speed,
+        uint acceleration,
+        ushort wheelHundredths,
+        double speedMillimetersPerSecond,
+        CancellationToken token)
+    {
+        _ = speedMillimetersPerSecond;
+        var initial = await RequestFreshTofMeasurementAsync(
+            tofFrontBackDeviceId,
+            token);
+        if (initial is not { Valid: true })
+        {
+            throw new InvalidOperationException(
+                "移动机械臂开始前没有有效的前方 TOF 数据。");
+        }
+
+        var currentDistanceMm = initial.DistanceMillimeters;
+        var successDistanceMm =
+            PickupFrontMaximumDistanceMm;
+        var requestedTravelMm = currentDistanceMm - targetDistanceMm;
+        if (currentDistanceMm <= targetDistanceMm)
+        {
+            UpdateMovingArmTofDisplay(currentDistanceMm);
+            AddLog(
+                $"前方 TOF 已为 {currentDistanceMm:0.0} mm，" +
+                $"不大于运动计算目标 " +
+                $"{targetDistanceMm:0.0} mm，" +
+                "无需额外前进，移动机械臂保持使能。");
+            return;
+        }
+
+        AddLog(
+            $"快捷任务按手动距离命令前进：" +
+            $"当前 {currentDistanceMm:0.0} mm - " +
+            $"目标 {targetDistanceMm:0.0} mm = " +
+            $"前进 {requestedTravelMm:0.0} mm；" +
+            $"最终小于 {successDistanceMm:0.0} mm 即通过。");
+        await MoveByCalibratedDistanceCoreAsync(
+            MovingArmDeviceId,
+            requestedTravelMm,
+            speed,
+            acceleration,
+            wheelHundredths,
+            token,
+            releaseWhenFinished: false);
+
+        var finalMeasurement = await RequestFreshTofMeasurementAsync(
+            tofFrontBackDeviceId,
+            token);
+        if (finalMeasurement is not { Valid: true })
+        {
+            throw new TimeoutException(
+                "移动机械臂停止后没有有效的前方 TOF 数据。");
+        }
+
+        UpdateMovingArmTofDisplay(
+            finalMeasurement.DistanceMillimeters);
+        AddLog(
+            $"快捷任务前方运动结束：计算行程 " +
+            $"{requestedTravelMm:0.0} mm，最终 TOF " +
+            $"{finalMeasurement.DistanceMillimeters:0.0} mm。");
+        if (finalMeasurement.DistanceMillimeters >=
+            successDistanceMm)
+        {
+            throw new InvalidOperationException(
+                $"移动机械臂已按计算距离停止，但前方 TOF 为 " +
+                $"{finalMeasurement.DistanceMillimeters:0.0} mm，" +
+                $"未小于成功阈值 " +
+                $"{successDistanceMm:0.0} mm。");
+        }
+    }
+
+    private async Task MoveMovingArmToFrontDistancePredictiveExperimentalAsync(
+        double targetDistanceMm,
+        uint speed,
+        uint acceleration,
+        double speedMillimetersPerSecond,
+        CancellationToken token)
+    {
+        var initial = await RequestFreshTofMeasurementAsync(
+            tofFrontBackDeviceId,
+            token);
+        if (initial is not { Valid: true })
+        {
+            throw new InvalidOperationException(
+                "移动机械臂开始前没有有效的前方 TOF 数据。");
+        }
+
+        var startPosition = await QueryPositionAsync(
+            MovingArmDeviceId,
+            token)
+            ?? throw new InvalidOperationException(
+                "移动机械臂没有位置反馈，不能开始 TOF 定位。");
+        var startDistanceMm = initial.DistanceMillimeters;
+        var initialErrorMm = startDistanceMm - targetDistanceMm;
+        if (initialErrorMm <= 0.0)
+        {
+            UpdateMovingArmTofDisplay(startDistanceMm);
+            AddLog(
+                $"前方 TOF 已在 {startDistanceMm:0.0} mm，" +
+                $"小于 {targetDistanceMm:0.0} mm，无需额外运动，" +
+                "移动机械臂保持使能。");
+            return;
+        }
+
+        var interfaceDirection = initialErrorMm > 0 ? 1 : -1;
+        var protocolDirection = GetQuickTaskProtocolDirection(
+            MovingArmDeviceId,
+            interfaceDirection);
+        var countsPerMillimeter =
+            GetQuickTaskCountsPerMillimeter(MovingArmDeviceId);
+        var expectedTravelMm = Math.Abs(initialErrorMm);
+        var runwayExtraMm = expectedTravelMm >= 15.0
+            ? Math.Clamp(expectedTravelMm * 0.15, 8.0, 30.0)
+            : 0.0;
+        var initialTravelCounts = checked((int)Math.Round(
+            (expectedTravelMm + runwayExtraMm) *
+            countsPerMillimeter,
+            MidpointRounding.AwayFromZero));
+        var targetPosition = checked(
+            startPosition +
+            protocolDirection * Math.Max(1, initialTravelCounts));
+
+        var timeoutSeconds = Math.Clamp(
+            expectedTravelMm /
+            Math.Max(1.0, speedMillimetersPerSecond) *
+            1.5 +
+            20.0,
+            30.0,
+            600.0);
+        var deadline = DateTimeOffset.Now +
+                       TimeSpan.FromSeconds(timeoutSeconds);
+        var stopCommandIssued = false;
+        var lastValidAt = DateTimeOffset.Now;
+        var lastLogAt = DateTimeOffset.MinValue;
+        var lastPosition = startPosition;
+        var lastProgressAt = DateTimeOffset.Now;
+        var previousTofDistanceMm = startDistanceMm;
+        var previousTofSampleAt = DateTimeOffset.Now;
+        double? filteredTofRateMmPerSecond = null;
+        var accelerationMillimetersPerSecond2 =
+            Math.Max(1.0, acceleration / 10.0);
+
+        AddLog(
+            $"前方 TOF 连续运动开始：" +
+            $"{startDistanceMm:0.0} → {targetDistanceMm:0.0} mm，" +
+            $"速度 {speedMillimetersPerSecond:0.0} mm/s，" +
+            $"减速度 {accelerationMillimetersPerSecond2:0.0} mm/s²，" +
+            $"初始绝对目标 {targetPosition}。");
+        await SendAsync(
+            MotorProtocol.BuildTargetPosition(
+                targetPosition,
+                MovingArmDeviceId,
+                MotorProtocol.AbsoluteTarget,
+                ByteOrderMode.LittleEndian),
+            true,
+            token);
+
+        while (DateTimeOffset.Now < deadline)
+        {
+            token.ThrowIfCancellationRequested();
+            await Task.Delay(80, token);
+            var position = await QueryPositionAsync(
+                MovingArmDeviceId,
+                token);
+            var measurement = await RequestFreshTofMeasurementAsync(
+                tofFrontBackDeviceId,
+                token);
+            var sampledAt = DateTimeOffset.Now;
+            if (position is not int currentPosition)
+            {
+                continue;
+            }
+
+            if (Math.Abs(currentPosition - lastPosition) > 0)
+            {
+                lastPosition = currentPosition;
+                lastProgressAt = sampledAt;
+            }
+
+            if (measurement is not { Valid: true })
+            {
+                if (sampledAt - lastValidAt > TimeSpan.FromMilliseconds(800))
+                {
+                    throw new TimeoutException(
+                        "前方 TOF 在接近过程中持续无效，已中止取货。");
+                }
+
+                await Task.Delay(80, token);
+                continue;
+            }
+
+            lastValidAt = sampledAt;
+            var currentDistance = measurement.DistanceMillimeters;
+            var errorMm = currentDistance - targetDistanceMm;
+            var sampleSeconds = Math.Max(
+                0.001,
+                (sampledAt - previousTofSampleAt).TotalSeconds);
+            var measuredRateMmPerSecond =
+                (previousTofDistanceMm - currentDistance) /
+                sampleSeconds;
+            if (measuredRateMmPerSecond > 0.1)
+            {
+                filteredTofRateMmPerSecond =
+                    filteredTofRateMmPerSecond is double previousRate
+                        ? previousRate * 0.55 +
+                          measuredRateMmPerSecond * 0.45
+                        : measuredRateMmPerSecond;
+            }
+
+            previousTofDistanceMm = currentDistance;
+            previousTofSampleAt = sampledAt;
+            var predictedSpeedMmPerSecond = Math.Clamp(
+                filteredTofRateMmPerSecond ?? 0.0,
+                0.0,
+                speedMillimetersPerSecond * 1.25);
+            var reactionTimeSeconds = 0.20;
+            var brakingDistanceMm =
+                predictedSpeedMmPerSecond *
+                predictedSpeedMmPerSecond /
+                (2.0 * accelerationMillimetersPerSecond2);
+            var reactionDistanceMm =
+                predictedSpeedMmPerSecond *
+                reactionTimeSeconds;
+            var conservativeStopLeadMm =
+                brakingDistanceMm +
+                reactionDistanceMm;
+            var predictedStopDistanceMm =
+                currentDistance - conservativeStopLeadMm;
+            UpdateMovingArmTofDisplay(currentDistance);
+            workState.Text =
+                $"一键取货：前方 {currentDistance:0.0} mm，" +
+                $"预测停车 {predictedStopDistanceMm:0.0} mm，" +
+                $"目标 ≤ {targetDistanceMm:0.0} mm";
+
+            if (currentDistance <= targetDistanceMm ||
+                predictedStopDistanceMm <= targetDistanceMm)
+            {
+                stopCommandIssued = true;
+                AddLog(
+                    $"前方 TOF 预测制动停车：" +
+                    $"当前 {currentDistance:0.0} mm，" +
+                    $"估计速度 {predictedSpeedMmPerSecond:0.0} mm/s，" +
+                    $"制动距离 {brakingDistanceMm:0.0} mm，" +
+                    $"响应距离 {reactionDistanceMm:0.0} mm，" +
+                    $"保守提前量 {conservativeStopLeadMm:0.0} mm，" +
+                    $"预计停点 {predictedStopDistanceMm:0.0} mm，" +
+                    $"目标 ≤ {targetDistanceMm:0.0} mm。");
+                await SendAsync(
+                    MotorProtocol.BuildTargetPosition(
+                        0,
+                        MovingArmDeviceId,
+                        MotorProtocol.RelativeTarget,
+                        ByteOrderMode.LittleEndian),
+                    true,
+                    token);
+                break;
+            }
+
+            if (Math.Abs(currentPosition - targetPosition) <=
+                PositionTolerance)
+            {
+                var remainingTravelMm =
+                    Math.Max(
+                        currentDistance - targetDistanceMm,
+                        0.0) +
+                    Math.Max(
+                        8.0,
+                        speedMillimetersPerSecond * 0.15);
+                var remainingCounts = checked((int)Math.Round(
+                    remainingTravelMm * countsPerMillimeter,
+                    MidpointRounding.AwayFromZero));
+                targetPosition = checked(
+                    currentPosition +
+                    protocolDirection * Math.Max(1, remainingCounts));
+                AddLog(
+                    $"前方 TOF 尚未小于 " +
+                    $"{targetDistanceMm:0.0} mm，" +
+                    $"继续前进到绝对目标 {targetPosition}。");
+                await SendAsync(
+                    MotorProtocol.BuildTargetPosition(
+                        targetPosition,
+                        MovingArmDeviceId,
+                        MotorProtocol.AbsoluteTarget,
+                        ByteOrderMode.LittleEndian),
+                    true,
+                    token);
+            }
+
+            if (sampledAt - lastLogAt >= TimeSpan.FromSeconds(1))
+            {
+                lastLogAt = sampledAt;
+                AddLog(
+                    $"前方 TOF 连续闭环：{currentDistance:0.0} mm，" +
+                    $"误差 {errorMm:+0.0;-0.0;0.0} mm，" +
+                    $"速度估计 {predictedSpeedMmPerSecond:0.0} mm/s，" +
+                    $"制动提前量 {conservativeStopLeadMm:0.0} mm，" +
+                    $"位置 {currentPosition}/{targetPosition}。");
+            }
+
+            if (sampledAt - lastProgressAt >
+                    TimeSpan.FromSeconds(3) &&
+                !stopCommandIssued)
+            {
+                throw new TimeoutException(
+                    "移动机械臂在接近过程中没有产生有效位移。");
+            }
+        }
+
+        if (!stopCommandIssued)
+        {
+            throw new TimeoutException(
+                $"移动机械臂未能在允许时间内到达前方 " +
+                $"{targetDistanceMm:0.0} mm 以下。");
+        }
+
+        var stopStableSamples = 0;
+        var lastStopPosition = int.MinValue;
+        var stopDeadline = DateTimeOffset.Now + TimeSpan.FromSeconds(8);
+        while (DateTimeOffset.Now < stopDeadline)
+        {
+            token.ThrowIfCancellationRequested();
+            await Task.Delay(80, token);
+            var position = await QueryPositionAsync(
+                MovingArmDeviceId,
+                token);
+            if (position is not int stoppedPosition)
+            {
+                stopStableSamples = 0;
+                continue;
+            }
+
+            if (lastStopPosition != int.MinValue &&
+                Math.Abs(stoppedPosition - lastStopPosition) <= 2)
+            {
+                stopStableSamples++;
+            }
+            else
+            {
+                stopStableSamples = 0;
+            }
+
+            lastStopPosition = stoppedPosition;
+            if (stopStableSamples >= 3)
+            {
+                break;
+            }
+        }
+
+        var finalMeasurement = await RequestFreshTofMeasurementAsync(
+            tofFrontBackDeviceId,
+            token);
+        if (finalMeasurement is not { Valid: true } ||
+            finalMeasurement.DistanceMillimeters >
+            targetDistanceMm)
+        {
+            throw new TimeoutException(
+                "移动机械臂停车后前方距离仍未小于 " +
+                $"{targetDistanceMm:0.0} mm，当前位置为 " +
+                $"{(finalMeasurement is { Valid: true }
+                    ? $"{finalMeasurement.DistanceMillimeters:0.0} mm"
+                    : "无效")}。");
+        }
+
+        UpdateMovingArmTofDisplay(finalMeasurement.DistanceMillimeters);
+        AddLog(
+            $"前方 TOF 到位：{finalMeasurement.DistanceMillimeters:0.0} mm，" +
+            "连续运动完成并平滑停稳；移动机械臂保持使能。");
+    }
+
+    private async Task MoveGripperStateAsync(
+        bool extend,
+        uint speed,
+        uint acceleration,
+        ushort wheelHundredths,
+        CancellationToken token)
+    {
+        var signedTravelMm =
+            (extend ? 1.0 : -1.0) * GripperTravelCm * 10.0;
+        var result = await MoveByCalibratedDistanceCoreAsync(
+            GripperDeviceId,
+            signedTravelMm,
+            speed,
+            acceleration,
+            wheelHundredths,
+            token,
+            releaseWhenFinished: false);
+        if (!result.TargetReached)
+        {
+            gripperState = GripperFaultState;
+            SaveParameters();
+            RefreshMotorCards();
+            throw new InvalidOperationException(
+                $"钩爪{(extend ? "伸出" : "收回")}未达到目标位置。");
+        }
+
+        gripperState = extend
+            ? GripperExtendedState
+            : GripperRetractedState;
+        SaveParameters();
+        RefreshMotorCards();
+        AddLog($"钩爪状态：{gripperState}。");
+    }
+
+    private async Task ReturnMovingArmToInitialPositionAsync(
+        uint speed,
+        uint acceleration,
+        ushort wheelHundredths,
+        CancellationToken token,
+        byte targetType = MotorProtocol.AbsoluteTarget)
+    {
+        _ = speed;
+        _ = acceleration;
+        _ = wheelHundredths;
+        var startPosition = await QueryPositionAsync(
+            MovingArmDeviceId,
+            token)
+            ?? throw new InvalidOperationException(
+                "移动机械臂没有位置反馈，无法绝对回零。");
+        var countsPerMillimeter =
+            GetQuickTaskCountsPerMillimeter(MovingArmDeviceId);
+        var timeoutSeconds = Math.Clamp(
+            Math.Abs(startPosition) /
+            Math.Max(1.0, countsPerMillimeter) /
+            Math.Max(1.0, speed / 10.0) +
+            speed / Math.Max(1.0, acceleration) +
+            15.0,
+            20.0,
+            600.0);
+        var finalPosition = await ExecutePositionTargetAsync(
+            MovingArmDeviceId,
+            targetCounts: 0,
+            targetType,
+            toleranceCounts: PositionTolerance,
+            TimeSpan.FromSeconds(timeoutSeconds),
+            token);
+        if (Math.Abs(finalPosition) > PositionTolerance)
+        {
+            throw new TimeoutException(
+                $"移动机械臂未能回到绝对位置 0，当前位置 {finalPosition}。");
+        }
+
+        AddLog(
+            $"移动机械臂{(targetType == MotorProtocol.HomeTarget
+                ? "归零命令"
+                : "绝对回零")}完成：{startPosition} → " +
+            $"{finalPosition}，未使用后方挡板作为定位开关。");
+
+        var front = await RequestFreshTofMeasurementAsync(
+            tofFrontBackDeviceId,
+            token);
+        if (front is { Valid: true })
+        {
+            UpdateMovingArmTofDisplay(front.DistanceMillimeters);
+            AddLog(
+                $"回零后的前方 TOF 参考距离：" +
+                $"{front.DistanceMillimeters:0.0} mm。" +
+                "位置到位以编码器绝对零点为准。");
+        }
+    }
+
+    private async Task RotateArmToOutputAngleAsync(
+        double outputAngleDegrees,
+        uint speed,
+        uint acceleration,
+        CancellationToken token)
+    {
+        var targetCounts =
+            RotatingArmKinematics.OutputAngleToCounts(outputAngleDegrees);
+        var toleranceCounts = Math.Max(
+            PositionTolerance,
+            checked((int)Math.Round(
+                RotatingArmKinematics.OutputCountsPerTurn / 360.0,
+                MidpointRounding.AwayFromZero)));
+        var timeoutSeconds = Math.Clamp(
+            Math.Abs(targetCounts) / Math.Max(1.0, speed) +
+            speed / Math.Max(1.0, acceleration) +
+            20.0,
+            25.0,
+            600.0);
+        await ExecutePositionTargetAsync(
+            RotatingArmDeviceId,
+            targetCounts,
+            MotorProtocol.AbsoluteTarget,
+            toleranceCounts,
+            TimeSpan.FromSeconds(timeoutSeconds),
+            token);
+        AddLog(
+            $"旋转机械臂到位：输出端 {outputAngleDegrees:0.###}°，" +
+            $"速度 {speed / 10000.0:0.####} m/s（配置值 5 倍），" +
+            $"加速度 {acceleration / 10000.0:0.####} m/s²（配置值 5 倍），" +
+            "保持使能。");
+    }
+
+    private async Task RunConveyorsUntilLeftDistanceAsync(
+        double stopDistanceMm,
+        uint speed,
+        uint acceleration,
+        ushort wheelHundredths,
+        CancellationToken token)
+    {
+        var initial = await RequestFreshTofMeasurementAsync(
+            tofLeftDeviceId,
+            token);
+        if (initial is not { Valid: true })
+        {
+            throw new InvalidOperationException(
+                $"左侧 TOF 0x{tofLeftDeviceId:X2} 没有有效测距，" +
+                "不能启动传送带。");
+        }
+
+        var cargoTravelMm =
+            initial.DistanceMillimeters - stopDistanceMm;
+        if (cargoTravelMm <= ConveyorDistanceToleranceMm)
+        {
+            AddLog(
+                $"左侧 TOF 已为 " +
+                $"{initial.DistanceMillimeters:0.0} mm，不大于 " +
+                $"{stopDistanceMm:0.0} mm，无需启动传送带。");
+            return;
+        }
+
+        AddLog(
+            $"快捷任务传送带距离：当前左侧 TOF " +
+            $"{initial.DistanceMillimeters:0.0} mm - 目标 " +
+            $"{stopDistanceMm:0.0} mm = 货物移动 " +
+            $"{cargoTravelMm:0.0} mm。");
+        workState.Text =
+            $"一键取货：传送带货物移动 " +
+            $"{cargoTravelMm / 10.0:0.00} cm，" +
+            $"左侧 TOF 目标 {stopDistanceMm:0.0} mm";
+        await MoveConveyorPairByLeftTofAsync(
+            -(cargoTravelMm / 10.0),
+            speed,
+            acceleration,
+            wheelHundredths,
+            token,
+            releaseWhenFinished: false,
+            singlePass: true);
+
+        var final = await RequestFreshTofMeasurementAsync(
+            tofLeftDeviceId,
+            token);
+        if (final is not { Valid: true })
+        {
+            throw new TimeoutException(
+                "传送带停止后没有有效的左侧 TOF 数据。");
+        }
+
+        AddLog(
+            $"快捷任务传送带完成：左侧 TOF " +
+            $"{final.DistanceMillimeters:0.0} mm，目标 " +
+            $"{stopDistanceMm:0.0} mm。");
+    }
+
+    private async Task EnableAllQuickTaskMotorsAsync(
+        uint speed,
+        uint rotationSpeed,
+        uint acceleration,
+        uint rotationAcceleration,
+        uint conveyorSpeed,
+        uint conveyorAcceleration,
+        ushort wheelHundredths,
+        CancellationToken token)
+    {
+        foreach (var deviceId in new[]
+                 {
+                     RightConveyorDeviceId,
+                     MovingArmDeviceId,
+                     LeftConveyorDeviceId,
+                     GripperDeviceId,
+                     RotatingArmDeviceId
+                 })
+        {
+            var axisSpeed = deviceId == RotatingArmDeviceId
+                ? rotationSpeed
+                : IsConveyorSlot(deviceId)
+                    ? conveyorSpeed
+                    : speed;
+            var axisAcceleration = deviceId == RotatingArmDeviceId
+                ? rotationAcceleration
+                : IsConveyorSlot(deviceId)
+                    ? conveyorAcceleration
+                    : acceleration;
+            var axisWheelHundredths =
+                deviceId == RotatingArmDeviceId
+                    ? GetWheelHundredthsForSlot(
+                        deviceId,
+                        RotatingArmKinematics.WheelDiameterMillimeters)
+                    : wheelHundredths;
+            await ConfigureAxisForQuickTaskAsync(
+                deviceId,
+                axisSpeed,
+                axisAcceleration,
+                axisWheelHundredths,
+                token);
+            AddLog($"设备号 {deviceId} 已使能并保持使能。");
+        }
+    }
+
+    private async Task ConfigureAxisForQuickTaskAsync(
+        int deviceId,
+        uint speed,
+        uint acceleration,
+        ushort wheelHundredths,
+        CancellationToken token)
+    {
+        var motorNumber = motorNumberByDevice.TryGetValue(
+            deviceId,
+            out var knownMotorNumber)
+            ? knownMotorNumber
+            : Math.Clamp(deviceId, 0, 15);
+        await SendAsync(
+            MotorProtocol.BuildTorqueConfiguration(
+                deviceId,
+                (int)torqueLevel.Value,
+                motorNumber,
+                directionBit.Checked),
+            true,
+            token);
+        await Task.Delay(60, token);
+        for (var repeat = 0; repeat < 3; repeat++)
+        {
+            await SendAsync(
+                MotorProtocol.BuildWheelDiameter(
+                    deviceId,
+                    wheelHundredths),
+                true,
+                token);
+            await Task.Delay(15, token);
+        }
+
+        await SendAsync(
+            MotorProtocol.BuildSpeed(
+                speed,
+                deviceId,
+                ByteOrderMode.LittleEndian),
+            true,
+            token);
+        await SendAsync(
+            MotorProtocol.BuildAcceleration(
+                acceleration,
+                deviceId,
+                ByteOrderMode.LittleEndian),
+            true,
+            token);
+        await SendAsync(
+            MotorProtocol.BuildEnable(deviceId, enable: true),
+            true,
+            token);
+        await Task.Delay(90, token);
+        if (await QueryPositionAsync(deviceId, token) is null)
+        {
+            throw new InvalidOperationException(
+                $"设备号 {deviceId} 没有位置反馈，快捷任务已中止。");
+        }
+    }
+
+    private async Task<int> ExecutePositionTargetAsync(
+        int deviceId,
+        int targetCounts,
+        byte targetType,
+        int toleranceCounts,
+        TimeSpan timeout,
+        CancellationToken token)
+    {
+        var startPosition = await QueryPositionAsync(deviceId, token)
+            ?? throw new InvalidOperationException(
+                $"设备号 {deviceId} 没有位置反馈，不能运动。");
+        var expectedPosition = targetType == MotorProtocol.RelativeTarget
+            ? checked(startPosition + targetCounts)
+            : targetCounts;
+        if (Math.Abs(startPosition - expectedPosition) <= toleranceCounts)
+        {
+            return startPosition;
+        }
+
+        var startedAt = DateTimeOffset.Now;
+        var lastPosition = startPosition;
+        var lastPositionChangeAt = startedAt;
+        await SendAsync(
+            MotorProtocol.BuildTargetPosition(
+                targetCounts,
+                deviceId,
+                targetType,
+                ByteOrderMode.LittleEndian),
+            true,
+            token);
+
+        while (DateTimeOffset.Now - startedAt < timeout)
+        {
+            token.ThrowIfCancellationRequested();
+            await Task.Delay(100, token);
+            var position = await QueryPositionAsync(deviceId, token);
+            if (position is not int value)
+            {
+                continue;
+            }
+
+            if (Math.Abs(value - expectedPosition) <= toleranceCounts)
+            {
+                return value;
+            }
+
+            if (Math.Abs(value - lastPosition) > 0)
+            {
+                lastPositionChangeAt = DateTimeOffset.Now;
+            }
+            else if (DateTimeOffset.Now - lastPositionChangeAt >
+                         TimeSpan.FromMilliseconds(2500) &&
+                     DateTimeOffset.Now - startedAt >
+                         TimeSpan.FromMilliseconds(2000))
+            {
+                throw new TimeoutException(
+                    $"设备号 {deviceId} 已停止但未到目标，" +
+                    $"当前位置 {value}，目标 {expectedPosition}。");
+            }
+
+            lastPosition = value;
+        }
+
+        throw new TimeoutException(
+            $"设备号 {deviceId} 运动超时，" +
+            $"当前位置 {lastPosition}，目标 {expectedPosition}。");
+    }
+
+    private async Task<Tof8Measurement?> RequestFreshTofMeasurementAsync(
+        int deviceId,
+        CancellationToken token)
+    {
+        for (var attempt = 0; attempt < 5; attempt++)
+        {
+            var requestedAt = DateTimeOffset.Now;
+            await SendAsync(
+                Tof8Protocol.BuildMeasurementRequest(deviceId),
+                false,
+                token);
+            for (var wait = 0; wait < 8; wait++)
+            {
+                await Task.Delay(40, token);
+                var measurement = GetLatestTofMeasurement(deviceId);
+                if (measurement is not null &&
+                    measurement.ReceivedAt >= requestedAt)
+                {
+                    return measurement;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private int BuildQuickTaskRelativeTarget(
+        int deviceId,
+        int interfaceDirection,
+        double distanceMm)
+    {
+        var countsPerMillimeter =
+            GetQuickTaskCountsPerMillimeter(deviceId);
+        return ConveyorMotion.RelativeTargetCounts(
+            GetQuickTaskProtocolDirection(
+                deviceId,
+                interfaceDirection),
+            distanceMm,
+            countsPerMillimeter);
+    }
+
+    private double GetQuickTaskCountsPerMillimeter(int deviceId)
+    {
+        return countsPerMillimeterByDevice.TryGetValue(
+                   deviceId,
+                   out var countsPerMillimeter) &&
+               countsPerMillimeter > 0
+            ? countsPerMillimeter
+            : RotatingArmKinematics.ProtocolCountsPerMillimeter;
+    }
+
+    private static int GetQuickTaskProtocolDirection(
+        int deviceId,
+        int interfaceDirection)
+    {
+        if (IsGripperSlot(deviceId) ||
+            IsRightConveyorSlot(deviceId))
+        {
+            return interfaceDirection;
+        }
+
+        return -interfaceDirection;
+    }
+
+    private async Task StopConveyorPairAsync()
+    {
+        foreach (var deviceId in new[]
+                 {
+                     LeftConveyorDeviceId,
+                     RightConveyorDeviceId
+                 })
+        {
+            try
+            {
+                await SendAsync(
+                    MotorProtocol.BuildTargetPosition(
+                        0,
+                        deviceId,
+                        MotorProtocol.RelativeTarget,
+                        ByteOrderMode.LittleEndian),
+                    true,
+                    CancellationToken.None);
+            }
+            catch (Exception exception)
+            {
+                AddLog(
+                    $"停止设备号 {deviceId} 失败：{exception.Message}");
+            }
+        }
+    }
+
+    private async Task TryStopQuickTaskMotorsAsync()
+    {
+        if (!transport.IsConnected)
+        {
+            return;
+        }
+
+        foreach (var deviceId in new[]
+                 {
+                     RightConveyorDeviceId,
+                     MovingArmDeviceId,
+                     LeftConveyorDeviceId,
+                     GripperDeviceId,
+                     RotatingArmDeviceId
+                 })
+        {
+            try
+            {
+                await SendAsync(
+                    MotorProtocol.BuildTargetPosition(
+                        0,
+                        deviceId,
+                        MotorProtocol.RelativeTarget,
+                        ByteOrderMode.LittleEndian),
+                    true,
+                    CancellationToken.None);
+            }
+            catch
+            {
+            }
+        }
+
+        await TryReleaseAllAsync(log: true);
+    }
+
+    private async Task MoveSelectedAsync()
+    {
+        if (!initialized)
+        {
+            AddLog("运动请求被拒绝：请先点击“初始化电机”。");
+            MessageBox.Show(
+                this,
+                "请先点击“初始化电机”，完成固定设备号的参数写入和位置确认。",
+                "尚未初始化");
+            return;
+        }
+
+        if (busy)
+        {
+            AddLog("运动请求被忽略：当前已有任务正在运行。");
+            workState.Text = "当前已有任务正在运行，请等待结束或点击“停止并释放”。";
+            return;
+        }
+
+        var isConveyor = IsConveyorSlot(selectedSlot);
+        var deviceId = isConveyor
+            ? RightConveyorDeviceId
+            : selectedSlot;
+        var deviceIds = isConveyor
+            ? new[] { RightConveyorDeviceId, LeftConveyorDeviceId }
+            : new[] { deviceId };
+        AddLog(
+            $"点击运动：{(isConveyor ? "传送带" : $"电机 {selectedSlot}")}，" +
+            $"设备号 {string.Join(" + ", deviceIds)}，" +
+            $"力矩 {torqueLevel.Value:0}/15。");
+        workState.Text =
+            $"准备运动{(isConveyor ? "传送带" : $"设备号 {deviceId}")}，" +
+            "请核对并确认弹窗。";
+        var activeDeviceIds = GetActiveDeviceIds();
+        var missingDeviceIds = deviceIds
+            .Where(id => !activeDeviceIds.Contains(id))
+            .ToArray();
+        if (missingDeviceIds.Length > 0)
+        {
+            var message =
+                (isConveyor
+                    ? $"传送带需要设备号 {RightConveyorDeviceId} 和 " +
+                      $"{LeftConveyorDeviceId} 同时在线。当前缺少："
+                    : $"电机 {selectedSlot} 当前没有在线反馈，请先扫描或绑定。") +
+                string.Join(
+                    "、",
+                    missingDeviceIds.Select(id => $"设备号 {id}"));
+            AddLog(message);
+            workState.Text = message;
+            if (!isConveyor)
+            {
+                MessageBox.Show(this, message, "电机未在线");
+            }
+
+            return;
+        }
+
+        if (!TryReadMotion(
+                out var distance,
+                out var speed,
+                out var acceleration,
+                out var wheelHundredths,
+                showErrorDialog: !isConveyor))
+        {
+            return;
+        }
+
+        Tof8Measurement? conveyorReferenceTof = null;
+        if (isConveyor)
+        {
+            conveyorReferenceTof = await RequestFreshTofMeasurementAsync(
+                tofLeftDeviceId,
+                lifetimeCancellation.Token);
+            if (conveyorReferenceTof is not { Valid: true })
+            {
+                var message =
+                    $"左侧 TOF 0x{tofLeftDeviceId:X2} 没有有效测距，" +
+                    "无法按货物实际位移控制传送带。请先开始 TOF 测距，" +
+                    "并确认货物位于左侧 TOF 的有效范围内。";
+                AddLog(message);
+                workState.Text = message;
+                return;
+            }
+        }
+
+        var isAngleMode = IsRotatingArmSlot(deviceId);
+        var isGripperMode = IsGripperSlot(deviceId);
+        var motionSpeed = isAngleMode
+            ? speed > uint.MaxValue / 5
+                ? uint.MaxValue
+                : speed * 5
+            : speed;
+        var motionAcceleration = isAngleMode
+            ? acceleration > uint.MaxValue / 5
+                ? uint.MaxValue
+                : acceleration * 5
+            : acceleration;
+        var selectedGripperState =
+            clawMotionState.SelectedItem as string ?? GripperRetractedState;
+        var directionText = distance == 0
+            ? "静止"
+            : distance > 0
+                ? "前进"
+                : "后退";
+        var actionText = isAngleMode
+            ? $"旋转角度：{distance:0.###}°"
+            : isGripperMode
+                ? $"钩爪：{selectedGripperState}，" +
+                  $"实际行程 {Math.Abs(distance):0.##} cm"
+                : isConveyor
+                    ? $"传送带：货物{directionText} " +
+                      $"{Math.Abs(distance):0.##} cm"
+                    : $"动作：{directionText} {Math.Abs(distance):0.##} cm";
+        var answer = MessageBox.Show(
+            this,
+            (isConveyor
+                ? $"执行器：传送带（设备号 " +
+                  $"{RightConveyorDeviceId} + " +
+                  $"{LeftConveyorDeviceId}，同步运动）\n"
+                : $"设备号 {deviceId}\n") +
+            $"{actionText}\n" +
+            $"速度：{motionSpeed / 10000.0:0.####} m/s" +
+            $"{(isAngleMode ? "（界面值 5 倍）" : string.Empty)}\n" +
+            $"加速度：{motionAcceleration / 10000.0:0.####} m/s²" +
+            $"{(isAngleMode ? "（界面值 5 倍）" : string.Empty)}\n" +
+            $"力矩：{torqueLevel.Value:0}/15（运动前写入）\n" +
+            (isConveyor
+                ? $"左侧 TOF 起点：" +
+                  $"{conveyorReferenceTof!.DistanceMillimeters:0.0} mm\n"
+                : string.Empty) +
+            (isConveyor
+                ? $"马达号：{string.Join(" + ", deviceIds.Select(GetMotorNumberForDevice))}\n\n"
+                : $"马达号：{GetMotorNumberForDevice(deviceId)}\n\n") +
+            $"{(isAngleMode
+                ? $"角度模式按输出端角度输入，并按 " +
+                  $"{RotatingArmKinematics.GearRatio:0.###}:1 减速比发送单次相对位置。"
+                : isGripperMode
+                    ? $"钩爪按运动状态发送 {Math.Abs(distance):0.##} cm 相对位置，" +
+                      "使用当前标定比例和编码器闭环，不依赖 TOF 测距。"
+                    : isConveyor
+                        ? $"传送带以左侧 TOF 的读数变化作为运动距离；本次要求货物实际移动 " +
+                          $"{Math.Abs(distance):0.##} cm。设备号 " +
+                          $"{RightConveyorDeviceId}、" +
+                          $"{LeftConveyorDeviceId} 同步运行，" +
+                          "并仅在传送带参数区写入速度与加速度。"
+                    : "距离模式按标定比例发送单次相对位置，运动结束后由 TOF25/26 实测并更新校准。")}确认继续？",
+            "确认电机运动",
+            MessageBoxButtons.YesNo,
+            MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2);
+        if (answer != DialogResult.Yes)
+        {
+            return;
+        }
+
+        using var operation = CancellationTokenSource.CreateLinkedTokenSource(
+            lifetimeCancellation.Token);
+        operationCancellation = operation;
+        busy = true;
+        UpdateControlState();
+        try
+        {
+            var result = isConveyor
+                ? await MoveConveyorPairByLeftTofAsync(
+                    distance,
+                    motionSpeed,
+                    motionAcceleration,
+                    wheelHundredths,
+                    operation.Token)
+                : await MoveMotorCoreAsync(
+                    deviceId,
+                    distance,
+                    motionSpeed,
+                    motionAcceleration,
+                    wheelHundredths,
+                    operation.Token);
+            if (IsMovingArmSlot(deviceId) && result.SelfMoved)
+            {
+                await UpdateMovingArmDistanceAfterMotionAsync(operation.Token);
+            }
+
+            if (isGripperMode && result.SelfMoved)
+            {
+                gripperState = distance > 0
+                    ? GripperExtendedState
+                    : GripperRetractedState;
+                SaveParameters();
+                RefreshMotorCards();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            AddLog($"设备号 {deviceId} 运动已取消并释放。");
+        }
+        catch (Exception exception)
+        {
+            var message = (isConveyor
+                ? "传送带运动未完成："
+                : $"设备号 {deviceId} 运动失败：") +
+                exception.Message;
+            AddLog(message);
+            workState.Text = message;
+            if (!isConveyor)
+            {
+                MessageBox.Show(
+                    this,
+                    exception.Message,
+                    "运动失败",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+            }
+        }
+        finally
+        {
+            busy = false;
+            operationCancellation = null;
+            UpdateControlState();
+        }
+    }
+
+    private async Task JogSelectedDeviceAsync()
+    {
+        if (!transport.IsConnected)
+        {
+            MessageBox.Show(this, "请先连接 CANable2。", "尚未连接");
+            return;
+        }
+
+        if (busy)
+        {
+            workState.Text = "当前已有任务正在运行，请等待结束。";
+            return;
+        }
+
+        if (!initialized)
+        {
+            MessageBox.Show(
+                this,
+                "请先初始化电机，再执行单轴识别点动。",
+                "尚未初始化电机");
+            return;
+        }
+
+        if (deviceList.SelectedItems.Count != 1 ||
+            deviceList.SelectedItems[0].Tag is not int deviceId)
+        {
+            MessageBox.Show(
+                this,
+                "请先在设备列表中只选择一个设备号，再点击“单轴点动测试”。",
+                "未选择设备号");
+            return;
+        }
+
+        if (!GetActiveDeviceIds().Contains(deviceId))
+        {
+            MessageBox.Show(
+                this,
+                $"设备号 {deviceId} 当前没有在线位置反馈。",
+                "设备未在线");
+            return;
+        }
+
+        if (!TryReadPositiveDouble(wheelDiameterMm, out var wheelMm) ||
+            wheelMm > 655.35)
+        {
+            MessageBox.Show(
+                this,
+                "轮径必须是有效正数，且不能超过 655.35 mm。",
+                "参数错误");
+            return;
+        }
+
+        var wheelHundredths = GetWheelHundredthsForSlot(
+            deviceId,
+            wheelMm);
+        if (MessageBox.Show(
+                this,
+                $"本次只向设备号 {deviceId} 发送一次单轴点动，\n" +
+                $"目标计数：{SingleAxisJogTargetCounts}\n" +
+                "速度：0.02 m/s，加速度：0.05 m/s²\n\n" +
+                "其他设备不会收到运动目标。请确认该机构周围安全。确认执行？",
+                "单轴点动测试",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        using var operation = CancellationTokenSource.CreateLinkedTokenSource(
+            lifetimeCancellation.Token);
+        operationCancellation = operation;
+        busy = true;
+        UpdateControlState();
+        try
+        {
+            workState.Text = $"单轴点动：正在配置设备号 {deviceId}…";
+            await ConfigureAxisForQuickTaskAsync(
+                deviceId,
+                speed: 200,
+                acceleration: 500,
+                wheelHundredths: wheelHundredths,
+                token: operation.Token);
+            var startPosition = await QueryPositionAsync(
+                deviceId,
+                operation.Token)
+                ?? throw new InvalidOperationException(
+                    $"设备号 {deviceId} 没有位置反馈。");
+            await SendAsync(
+                MotorProtocol.BuildTargetPosition(
+                    SingleAxisJogTargetCounts,
+                    deviceId,
+                    MotorProtocol.RelativeTarget,
+                    ByteOrderMode.LittleEndian),
+                true,
+                operation.Token);
+
+            var finalPosition = startPosition;
+            var deadline = DateTimeOffset.Now + TimeSpan.FromSeconds(8);
+            while (DateTimeOffset.Now < deadline)
+            {
+                await Task.Delay(100, operation.Token);
+                var position = await QueryPositionAsync(
+                    deviceId,
+                    operation.Token);
+                if (position is not int value)
+                {
+                    continue;
+                }
+
+                finalPosition = value;
+                if (Math.Abs(value - startPosition) >=
+                    SingleAxisJogTargetCounts - PositionTolerance)
+                {
+                    break;
+                }
+            }
+
+            var moved = Math.Abs(finalPosition - startPosition);
+            workState.Text =
+                $"单轴点动完成：设备号 {deviceId}，" +
+                $"{startPosition} → {finalPosition}，位移 {moved} 计数。";
+            AddLog(workState.Text);
+        }
+        catch (OperationCanceledException)
+        {
+            AddLog($"设备号 {deviceId} 单轴点动已取消。");
+        }
+        catch (Exception exception)
+        {
+            workState.Text =
+                $"设备号 {deviceId} 单轴点动失败：{exception.Message}";
+            AddLog(workState.Text);
+        }
+        finally
+        {
+            try
+            {
+                if (transport.IsConnected)
+                {
+                    await SendAsync(
+                        MotorProtocol.BuildTargetPosition(
+                            0,
+                            deviceId,
+                            MotorProtocol.RelativeTarget,
+                            ByteOrderMode.LittleEndian),
+                        true,
+                        CancellationToken.None);
+                    await SendAsync(
+                        MotorProtocol.BuildEnable(deviceId, false),
+                        true,
+                        CancellationToken.None);
+                }
+            }
+            catch
+            {
+            }
+
+            busy = false;
+            operationCancellation = null;
+            UpdateControlState();
+        }
+    }
+
+    private int GetMotorNumberForDevice(int deviceId)
+    {
+        return motorNumberByDevice.TryGetValue(
+            deviceId,
+            out var motorNumber)
+            ? motorNumber
+            : Math.Clamp(deviceId, 0, 15);
+    }
+
+    private async Task<MoveResult> MoveConveyorPairByLeftTofAsync(
+        double targetDistanceCm,
+        uint speed,
+        uint acceleration,
+        ushort wheelHundredths,
+        CancellationToken token,
+        bool releaseWhenFinished = true,
+        bool singlePass = false)
+    {
+        _ = wheelHundredths;
+        var targetTravelMm = Math.Abs(targetDistanceCm) * 10.0;
+        if (targetTravelMm < 0.1)
+        {
+            throw new ArgumentException("传送带目标距离过小。");
+        }
+
+        var startTof = await RequestFreshTofMeasurementAsync(
+            tofLeftDeviceId,
+            token);
+        if (startTof is not { Valid: true })
+        {
+            throw new InvalidOperationException(
+                $"左侧 TOF 0x{tofLeftDeviceId:X2} 没有有效测距，" +
+                "不能按货物实际位移控制传送带。");
+        }
+
+        var startDistanceMm = startTof.DistanceMillimeters;
+        SetConveyorTofReference(startDistanceMm);
+        var deviceIds = new[]
+        {
+            RightConveyorDeviceId,
+            LeftConveyorDeviceId
+        };
+        var startPositions = new Dictionary<int, int>();
+        var finalPositions = new Dictionary<int, int?>();
+        foreach (var deviceId in deviceIds)
+        {
+            startPositions[deviceId] = await QueryPositionAsync(deviceId, token)
+                ?? throw new InvalidOperationException(
+                    $"传送带设备号 {deviceId} 没有位置反馈，不能同步运动。");
+            finalPositions[deviceId] = startPositions[deviceId];
+        }
+
+        var targetStart = FrameCount();
+        var speedMillimetersPerSecond = Math.Max(1.0, speed / 10.0);
+        var accelerationMillimetersPerSecond2 = Math.Max(
+            1.0,
+            acceleration / 10.0);
+        var brakingDistanceMm =
+            speedMillimetersPerSecond * speedMillimetersPerSecond /
+            (2.0 * accelerationMillimetersPerSecond2);
+        var currentTravelMm = 0.0;
+        try
+        {
+            AddLog(
+                "传送带左侧 TOF 距离控制开始：" +
+                $"设备号 {RightConveyorDeviceId} + {LeftConveyorDeviceId}，" +
+                $"货物起点 {startDistanceMm:0.0} mm，" +
+                $"目标位移 {targetTravelMm:0.0} mm，" +
+                $"速度 {speed / 10000.0:0.####} m/s，" +
+                $"加速度 {acceleration / 10000.0:0.####} m/s²。");
+
+            var maximumAttempts = singlePass ? 1 : 3;
+            for (var correction = 0;
+                 correction < maximumAttempts;
+                 correction++)
+            {
+                var remainingTravelMm = targetTravelMm - currentTravelMm;
+                if (Math.Abs(remainingTravelMm) <=
+                    ConveyorDistanceToleranceMm)
+                {
+                    break;
+                }
+
+                if (remainingTravelMm < 0)
+                {
+                    throw new InvalidOperationException(
+                        $"货物已移动 {currentTravelMm:0.0} mm，" +
+                        $"超过目标 {targetTravelMm:0.0} mm，" +
+                        "为避免反向拖动，已停止。");
+                }
+
+                var travelAtAttemptStartMm = currentTravelMm;
+                // With calibration, use the same precise relative-target
+                // pattern as the moving arm instead of relying on an
+                // emergency stop during a 1000 mm runway command.
+                var hasCalibratedTarget = deviceIds.All(deviceId =>
+                    countsPerMillimeterByDevice.TryGetValue(
+                        deviceId,
+                        out var countsPerMillimeter) &&
+                    countsPerMillimeter is > 0.1 and < 1000);
+                var fastApproachReserveMm =
+                    !singlePass &&
+                    correction == 0 &&
+                    hasCalibratedTarget
+                        ? Math.Min(
+                            ConveyorFastApproachReserveMm,
+                            Math.Max(2.0, remainingTravelMm * 0.20))
+                        : 0.0;
+                var commandDistanceMm = hasCalibratedTarget
+                    ? Math.Max(
+                        0.1,
+                        remainingTravelMm - fastApproachReserveMm)
+                    : correction == 0
+                        ? Math.Max(1000.0, targetTravelMm * 10.0)
+                        : Math.Max(
+                            20.0,
+                            remainingTravelMm + (brakingDistanceMm * 4.0));
+                var useSlowApproach =
+                    !singlePass &&
+                    (correction > 0 ||
+                     (hasCalibratedTarget &&
+                      commandDistanceMm <
+                      remainingTravelMm - 0.1 &&
+                      commandDistanceMm <= 1.0));
+                var attemptSpeed = useSlowApproach
+                    ? Math.Min(speed, ConveyorSlowSpeedProtocol)
+                    : speed;
+                var attemptAcceleration = useSlowApproach
+                    ? Math.Min(
+                        acceleration,
+                        ConveyorSlowAccelerationProtocol)
+                    : acceleration;
+                var attemptSpeedMillimetersPerSecond =
+                    Math.Max(1.0, attemptSpeed / 10.0);
+                var attemptAccelerationMillimetersPerSecond2 =
+                    Math.Max(1.0, attemptAcceleration / 10.0);
+                foreach (var deviceId in deviceIds)
+                {
+                    await SendAsync(
+                        MotorProtocol.BuildTorqueConfiguration(
+                            deviceId,
+                            (int)torqueLevel.Value,
+                            GetMotorNumberForDevice(deviceId),
+                            directionBit.Checked),
+                        true,
+                        token);
+                    await Task.Delay(60, token);
+                    await SendAsync(
+                        MotorProtocol.BuildSpeed(
+                            attemptSpeed,
+                            deviceId,
+                            ByteOrderMode.LittleEndian),
+                        true,
+                        token);
+                    await SendAsync(
+                        MotorProtocol.BuildAcceleration(
+                            attemptAcceleration,
+                            deviceId,
+                            ByteOrderMode.LittleEndian),
+                        true,
+                        token);
+                    await SendAsync(
+                        MotorProtocol.BuildEnable(deviceId, true),
+                        true,
+                        token);
+                    await Task.Delay(60, token);
+                }
+
+                var attemptStopLeadMm = Math.Clamp(
+                    ConveyorMotion.TofStopLeadMillimeters(
+                        attemptSpeedMillimetersPerSecond,
+                        attemptAccelerationMillimetersPerSecond2),
+                    1.0,
+                    Math.Max(2.0, remainingTravelMm * 0.5));
+                var interfaceDirection = Math.Sign(targetDistanceCm);
+                var targetCountsByDevice = deviceIds.ToDictionary(
+                    deviceId => deviceId,
+                    deviceId => BuildQuickTaskRelativeTarget(
+                        deviceId,
+                        interfaceDirection,
+                        commandDistanceMm));
+                var rightTarget =
+                    targetCountsByDevice[RightConveyorDeviceId];
+                var leftTarget =
+                    targetCountsByDevice[LeftConveyorDeviceId];
+                var attemptStartedAt = DateTimeOffset.Now;
+                var attemptTimeout = TimeSpan.FromSeconds(
+                    Math.Clamp(
+                        remainingTravelMm /
+                        attemptSpeedMillimetersPerSecond +
+                        attemptSpeedMillimetersPerSecond /
+                        attemptAccelerationMillimetersPerSecond2 +
+                        5.0,
+                        5.0,
+                        180.0));
+                var lastValidTofAt = attemptStartedAt;
+                var previousTravelMm = currentTravelMm;
+                var previousSampleAt = attemptStartedAt;
+                var lastObservedPositions = new Dictionary<int, int>(
+                    startPositions);
+                var lastPositionChangeAt = attemptStartedAt;
+                var lastRunwaySentAt = attemptStartedAt;
+                var lastLogAt = DateTimeOffset.MinValue;
+                var bothEncodersReached = false;
+
+                try
+                {
+                    AddLog(
+                        $"传送带第 {correction + 1} 段运行：" +
+                        (hasCalibratedTarget
+                            ? $"精确目标 {commandDistanceMm:0.0}/" +
+                              $"{remainingTravelMm:0.0} mm，" +
+                              $"速度 {attemptSpeed / 10000.0:0.###} m/s，" +
+                              $"右 {rightTarget} / 左 {leftTarget}。"
+                            : $"按左侧 TOF 控制剩余 " +
+                              $"{remainingTravelMm:0.0} mm。"));
+                    await SendAsync(
+                        MotorProtocol.BuildTargetPosition(
+                            rightTarget,
+                            RightConveyorDeviceId,
+                            MotorProtocol.RelativeTarget,
+                            ByteOrderMode.LittleEndian),
+                        true,
+                        token);
+                    await SendAsync(
+                        MotorProtocol.BuildTargetPosition(
+                            leftTarget,
+                            LeftConveyorDeviceId,
+                            MotorProtocol.RelativeTarget,
+                            ByteOrderMode.LittleEndian),
+                        true,
+                        token);
+
+                    for (var attempt = 0;
+                         DateTimeOffset.Now - attemptStartedAt <
+                         attemptTimeout;
+                         attempt++)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        var queryStartedAt = DateTimeOffset.Now;
+                        await SendAsync(
+                            Tof8Protocol.BuildMeasurementRequest(
+                                tofLeftDeviceId),
+                            false,
+                            token);
+                        await Task.Delay(40, token);
+                        var measurement = GetLatestTofMeasurement(
+                            tofLeftDeviceId);
+                        var sampledAt = DateTimeOffset.Now;
+                        if (measurement is null ||
+                            measurement.ReceivedAt < queryStartedAt)
+                        {
+                            if (sampledAt - lastValidTofAt >
+                                TimeSpan.FromMilliseconds(600))
+                            {
+                                throw new TimeoutException(
+                                    $"左侧 TOF 0x{tofLeftDeviceId:X2} " +
+                                    "在传送带运行中失去有效数据，已停止。");
+                            }
+
+                            continue;
+                        }
+
+                        if (measurement is { Valid: true })
+                        {
+                            lastValidTofAt = sampledAt;
+                            currentTravelMm = Math.Abs(
+                                measurement.DistanceMillimeters -
+                                startDistanceMm);
+                            var sampleSeconds = Math.Max(
+                                0.001,
+                                (sampledAt - previousSampleAt)
+                                .TotalSeconds);
+                            var rateMmPerSecond = Math.Abs(
+                                currentTravelMm - previousTravelMm) /
+                                sampleSeconds;
+                            previousTravelMm = currentTravelMm;
+                            previousSampleAt = sampledAt;
+                            var predictedTravelMm =
+                                currentTravelMm +
+                                (rateMmPerSecond * 0.08);
+                            if (!hasCalibratedTarget &&
+                                predictedTravelMm >=
+                                targetTravelMm - attemptStopLeadMm)
+                            {
+                                break;
+                            }
+                        }
+                        else if (sampledAt - lastValidTofAt >
+                                 TimeSpan.FromMilliseconds(600))
+                        {
+                            throw new TimeoutException(
+                                $"左侧 TOF 0x{tofLeftDeviceId:X2} " +
+                                "在传送带运行中失去有效数据，已停止。");
+                        }
+
+                        if (attempt % 4 == 0)
+                        {
+                            bothEncodersReached =
+                                hasCalibratedTarget;
+                            foreach (var deviceId in deviceIds)
+                            {
+                                var position = await QueryPositionAsync(
+                                    deviceId,
+                                    token);
+                                finalPositions[deviceId] = position;
+                                if (position is not int value)
+                                {
+                                    bothEncodersReached = false;
+                                    continue;
+                                }
+
+                                if (Math.Abs(
+                                        value -
+                                        lastObservedPositions[deviceId]) >=
+                                    PositionTolerance)
+                                {
+                                    lastObservedPositions[deviceId] = value;
+                                    lastPositionChangeAt = sampledAt;
+                                }
+
+                                if (hasCalibratedTarget)
+                                {
+                                    var moved =
+                                        value -
+                                        startPositions[deviceId];
+                                    var target =
+                                        targetCountsByDevice[deviceId];
+                                    var encoderTolerance = Math.Min(
+                                        PositionTolerance,
+                                        Math.Max(
+                                            1,
+                                            Math.Abs(target) / 4));
+                                    var reached = target > 0
+                                        ? moved >=
+                                          target - encoderTolerance
+                                        : moved <=
+                                          target + encoderTolerance;
+                                    bothEncodersReached &= reached;
+                                }
+                            }
+                        }
+
+                        if (hasCalibratedTarget &&
+                            bothEncodersReached)
+                        {
+                            AddLog(
+                                $"传送带精确目标已完成：货物 " +
+                                $"{currentTravelMm:0.0}/" +
+                                $"{targetTravelMm:0.0} mm。");
+                            break;
+                        }
+
+                        if (!hasCalibratedTarget &&
+                            sampledAt - lastPositionChangeAt >=
+                                TimeSpan.FromMilliseconds(1200) &&
+                            sampledAt - lastRunwaySentAt >=
+                                TimeSpan.FromMilliseconds(1200))
+                        {
+                            await SendAsync(
+                                MotorProtocol.BuildTargetPosition(
+                                    rightTarget,
+                                    RightConveyorDeviceId,
+                                    MotorProtocol.RelativeTarget,
+                                    ByteOrderMode.LittleEndian),
+                                true,
+                                token);
+                            await SendAsync(
+                                MotorProtocol.BuildTargetPosition(
+                                    leftTarget,
+                                    LeftConveyorDeviceId,
+                                    MotorProtocol.RelativeTarget,
+                                    ByteOrderMode.LittleEndian),
+                                true,
+                                token);
+                            lastRunwaySentAt = sampledAt;
+                            lastPositionChangeAt = sampledAt;
+                        }
+
+                        if (sampledAt - lastLogAt >=
+                            TimeSpan.FromMilliseconds(500))
+                        {
+                            lastLogAt = sampledAt;
+                            workState.Text =
+                                $"传送带货物移动：" +
+                                $"{currentTravelMm / 10.0:0.00}/" +
+                                $"{targetTravelMm / 10.0:0.00} cm，" +
+                                $"左侧 TOF " +
+                                $"{measurement.DistanceMillimeters:0.0} mm";
+                            UpdateConveyorTofDisplay(
+                                measurement.DistanceMillimeters);
+                        }
+                    }
+                }
+                finally
+                {
+                    try
+                    {
+                        await StopConveyorPairAsync();
+                    }
+                    catch
+                    {
+                    }
+
+                    if (releaseWhenFinished)
+                    {
+                        foreach (var deviceId in deviceIds)
+                        {
+                            try
+                            {
+                                await SendAsync(
+                                    MotorProtocol.BuildEnable(
+                                        deviceId,
+                                        false),
+                                    true,
+                                    CancellationToken.None);
+                            }
+                            catch
+                            {
+                            }
+                        }
+                    }
+                }
+
+                await Task.Delay(220, token);
+                var finalTof = await GetFreshTofMeasurementAsync(
+                    tofLeftDeviceId,
+                    token,
+                    maximumAgeMilliseconds: 300);
+                if (finalTof is not { Valid: true })
+                {
+                    throw new TimeoutException(
+                        "传送带停止后没有有效的左侧 TOF 数据，" +
+                        "无法确认货物实际位移。");
+                }
+
+                currentTravelMm = Math.Abs(
+                    finalTof.DistanceMillimeters - startDistanceMm);
+                UpdateConveyorTofDisplay(
+                    finalTof.DistanceMillimeters);
+                AddLog(
+                    $"传送带停止确认：货物位移 " +
+                    $"{currentTravelMm:0.0}/{targetTravelMm:0.0} mm，" +
+                    $"左侧 TOF {finalTof.DistanceMillimeters:0.0} mm。");
+                if (currentTravelMm - travelAtAttemptStartMm < 0.5 &&
+                    Math.Abs(currentTravelMm - targetTravelMm) >
+                    ConveyorDistanceToleranceMm &&
+                    !hasCalibratedTarget)
+                {
+                    throw new TimeoutException(
+                        "传送带已启动，但左侧 TOF 没检测到货物位移。" +
+                        "请检查货物是否在左侧 TOF 有效范围内，" +
+                        "以及传送带是否打滑。");
+                }
+            }
+        }
+        finally
+        {
+            try
+            {
+                await StopConveyorPairAsync();
+            }
+            catch
+            {
+            }
+
+            if (releaseWhenFinished)
+            {
+                foreach (var deviceId in deviceIds)
+                {
+                    try
+                    {
+                        await SendAsync(
+                            MotorProtocol.BuildEnable(deviceId, false),
+                            true,
+                            CancellationToken.None);
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+        }
+
+        await Task.Delay(120, token);
+        var movedAny = false;
+        var movedIds = new List<int>();
+        foreach (var deviceId in deviceIds)
+        {
+            var finalPosition = await QueryPositionAsync(deviceId, token);
+            finalPositions[deviceId] = finalPosition;
+            if (finalPosition is int value)
+            {
+                UpdateDevicePosition(deviceId, value);
+                var moved = Math.Abs(value - startPositions[deviceId]);
+                movedAny |= moved >= PositionTolerance;
+                if (moved >= PositionTolerance)
+                {
+                    movedIds.Add(deviceId);
+                }
+            }
+
+            var hasAck = FramesSince(targetStart).Any(frame =>
+                frame.Id == MotorProtocol.AckId &&
+                frame.Data.Length >= 3 &&
+                frame.Data[0] == 0x16 &&
+                frame.Data[1] == 0x04 &&
+                frame.Data[2] == deviceId);
+            if (hasAck)
+            {
+                UpdateDeviceAck(deviceId, true);
+            }
+        }
+
+        if (currentTravelMm >= 20.0)
+        {
+            foreach (var deviceId in deviceIds)
+            {
+                if (finalPositions[deviceId] is not int finalValue)
+                {
+                    continue;
+                }
+
+                var positionTravel =
+                    Math.Abs(finalValue - startPositions[deviceId]);
+                if (positionTravel < 100)
+                {
+                    continue;
+                }
+
+                var observedCountsPerMillimeter =
+                    positionTravel / currentTravelMm;
+                if (observedCountsPerMillimeter is not (> 0.1 and < 1000))
+                {
+                    continue;
+                }
+
+                countsPerMillimeterByDevice[deviceId] =
+                    countsPerMillimeterByDevice.TryGetValue(
+                        deviceId,
+                        out var storedCounts)
+                        ? storedCounts * 0.7 +
+                          observedCountsPerMillimeter * 0.3
+                        : observedCountsPerMillimeter;
+                AddLog(
+                    $"传送带左侧 TOF 校准：设备号 {deviceId}，" +
+                    $"货物实测 {currentTravelMm:0.0} mm，" +
+                    $"编码器 {positionTravel}，更新为 " +
+                    $"{countsPerMillimeterByDevice[deviceId]:0.0000} counts/mm。");
+            }
+
+            SaveParameters();
+        }
+
+        AddLog(
+            "传送带左侧 TOF 距离控制完成：" +
+            $"货物位移 {currentTravelMm / 10.0:0.00} cm，" +
+            string.Join(
+                "，",
+                deviceIds.Select(deviceId =>
+                    $"设备 {deviceId} " +
+                    $"{startPositions[deviceId]} → " +
+                    $"{finalPositions[deviceId]?.ToString(CultureInfo.InvariantCulture) ?? "无反馈"}")) +
+            "。");
+        return new MoveResult(
+            SelfMoved: movedAny,
+            TargetReached: true,
+            OtherMoved: false,
+            MovedDeviceIds: movedIds);
+    }
+
+    private async Task<MoveResult> MoveByCalibratedDistanceCoreAsync(
+        int deviceId,
+        double targetDistanceMm,
+        uint speed,
+        uint acceleration,
+        ushort wheelHundredths,
+        CancellationToken token,
+        bool releaseWhenFinished = true)
+    {
+        _ = wheelHundredths;
+        var frontBackTofId = tofFrontBackDeviceId;
+        var usesTofFeedback = !IsGripperSlot(deviceId);
+        Tof8Measurement? startMeasurement = null;
+        if (usesTofFeedback)
+        {
+            startMeasurement = await GetFreshTofMeasurementAsync(
+                frontBackTofId,
+                token);
+            if (startMeasurement is null || !startMeasurement.Valid)
+            {
+                throw new InvalidOperationException(
+                    $"TOF {frontBackTofId} 没有有效的前后距离，无法进行距离标定。");
+            }
+        }
+
+        var targetTravelMm = Math.Abs(targetDistanceMm);
+        if (targetTravelMm < 0.1)
+        {
+            throw new ArgumentException("目标距离过小。");
+        }
+
+        var useStoredCalibration = countsPerMillimeterByDevice.TryGetValue(
+            deviceId,
+            out var countsPerMillimeter);
+        if (!useStoredCalibration)
+        {
+            // First run on an axis is a calibration run.
+            countsPerMillimeter = 10.0;
+        }
+
+        // The right conveyor is mounted opposite to the other distance axes.
+        // The gripper also uses the opposite sign from its target-state mapping.
+        var commandSign = IsGripperSlot(deviceId)
+            ? Math.Sign(targetDistanceMm)
+            : IsRightConveyorSlot(deviceId)
+                ? Math.Sign(targetDistanceMm)
+                : -Math.Sign(targetDistanceMm);
+        var targetTenths = checked((int)Math.Round(
+            commandSign * targetTravelMm * countsPerMillimeter,
+            MidpointRounding.AwayFromZero));
+        if (targetTenths == 0)
+        {
+            throw new ArgumentException("目标距离换算后为 0。");
+        }
+
+        var startPosition = await QueryPositionAsync(deviceId, token)
+            ?? throw new InvalidOperationException(
+                $"设备号 {deviceId} 没有位置反馈，不能运动。");
+        var motorNumber = motorNumberByDevice.TryGetValue(
+            deviceId,
+            out var knownMotorNumber)
+            ? knownMotorNumber
+            : Math.Clamp(deviceId, 0, 15);
+
+        await SendAsync(
+            MotorProtocol.BuildTorqueConfiguration(
+                deviceId,
+                (int)torqueLevel.Value,
+                motorNumber,
+                directionBit.Checked),
+            true,
+            token);
+        await Task.Delay(80, token);
+        await SendAsync(
+            MotorProtocol.BuildSpeed(
+                speed,
+                deviceId,
+                ByteOrderMode.LittleEndian),
+            true,
+            token);
+        await SendAsync(
+            MotorProtocol.BuildAcceleration(
+                acceleration,
+                deviceId,
+                ByteOrderMode.LittleEndian),
+            true,
+            token);
+        await SendAsync(
+            MotorProtocol.BuildEnable(deviceId, true),
+            true,
+            token);
+        await Task.Delay(80, token);
+
+        var speedMillimetersPerSecond = Math.Max(1.0, speed / 10.0);
+        var accelerationMillimetersPerSecond2 = Math.Max(
+            1.0,
+            acceleration / 10.0);
+        var timeout = TimeSpan.FromSeconds(
+            Math.Clamp(
+                targetTravelMm / speedMillimetersPerSecond +
+                speedMillimetersPerSecond / accelerationMillimetersPerSecond2 +
+                4.0,
+                4.0,
+                60.0));
+        var startedAt = DateTimeOffset.Now;
+        var lastPosition = startPosition;
+        var targetAcknowledgement = false;
+        var targetStart = FrameCount();
+
+        try
+        {
+            AddLog(
+                $"单次标定距离运动：电机 0x{deviceId:X2}，" +
+                $"目标 {targetDistanceMm:0.0} mm（正数前进），" +
+                $"标定 {countsPerMillimeter:0.0000} counts/mm，" +
+                $"目标计数 {targetTenths}。");
+            await SendAsync(
+                MotorProtocol.BuildTargetPosition(
+                    targetTenths,
+                    deviceId,
+                    MotorProtocol.RelativeTarget,
+                    ByteOrderMode.LittleEndian),
+                true,
+                token);
+
+            while (DateTimeOffset.Now - startedAt < timeout)
+            {
+                token.ThrowIfCancellationRequested();
+                await Task.Delay(100, token);
+                var position = await QueryPositionAsync(deviceId, token);
+                if (position is int value)
+                {
+                    lastPosition = value;
+                    var moved = value - startPosition;
+                    var reachedByEncoder = targetTenths > 0
+                        ? moved >= targetTenths - PositionTolerance
+                        : moved <= targetTenths + PositionTolerance;
+                    if (reachedByEncoder)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            if (releaseWhenFinished)
+            {
+                try
+                {
+                    await SendAsync(
+                        MotorProtocol.BuildEnable(deviceId, false),
+                        true,
+                        CancellationToken.None);
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        await Task.Delay(250, token);
+        var finalPosition = await QueryPositionAsync(deviceId, token);
+        if (finalPosition is int finalValue)
+        {
+            lastPosition = finalValue;
+        }
+
+        var finalTof = usesTofFeedback
+            ? await GetFreshTofMeasurementAsync(
+                frontBackTofId,
+                token,
+                maximumAgeMilliseconds: 300)
+            : null;
+        var measuredTravelMm =
+            startMeasurement is { Valid: true } &&
+            finalTof is { Valid: true }
+            ? Math.Abs(finalTof.DistanceMillimeters -
+                       startMeasurement.DistanceMillimeters)
+            : 0.0;
+        var positionTravel = Math.Abs(lastPosition - startPosition);
+
+        targetAcknowledgement = FramesSince(targetStart).Any(frame =>
+            frame.Id == MotorProtocol.AckId &&
+            frame.Data.Length >= 3 &&
+            frame.Data[0] == 0x16 &&
+            frame.Data[1] == 0x04 &&
+            frame.Data[2] == deviceId);
+        if (targetAcknowledgement)
+        {
+            UpdateDeviceAck(deviceId, true);
+        }
+
+        var reached = usesTofFeedback
+            ? finalTof is { Valid: true } &&
+              Math.Abs(measuredTravelMm - targetTravelMm) <= 3.0
+            : Math.Abs(positionTravel - Math.Abs(targetTenths)) <=
+              PositionTolerance;
+
+        // Never learn a new scale from a partial or timed-out move.
+        // A bad sample here permanently corrupts the next relative command.
+        if (reached &&
+            usesTofFeedback &&
+            measuredTravelMm >= 20.0 &&
+            positionTravel >= 100.0)
+        {
+            var observedCountsPerMillimeter =
+                positionTravel / measuredTravelMm;
+            if (observedCountsPerMillimeter is > 0.1 and < 1000)
+            {
+                countsPerMillimeterByDevice[deviceId] =
+                    useStoredCalibration
+                        ? countsPerMillimeter * 0.7 +
+                          observedCountsPerMillimeter * 0.3
+                        : observedCountsPerMillimeter;
+                SaveParameters();
+                AddLog(
+                    $"TOF 距离校准：设备号 {deviceId}，" +
+                    $"实测 {measuredTravelMm:0.0} mm，" +
+                    $"编码器 {positionTravel:0}，更新为 " +
+                    $"{countsPerMillimeterByDevice[deviceId]:0.0000} counts/mm。");
+            }
+        }
+
+        var result = new MoveResult(
+            SelfMoved: positionTravel >= PositionTolerance ||
+                       measuredTravelMm >= 1.0,
+            TargetReached: reached,
+            OtherMoved: false,
+            MovedDeviceIds: []);
+        UpdateDevicePosition(deviceId, lastPosition);
+        AddLog(usesTofFeedback
+            ? $"单次距离运动结束：目标 {targetTravelMm:0.0} mm，" +
+              $"TOF 实测 {measuredTravelMm:0.0} mm，" +
+              $"编码器位移 {positionTravel:0}，" +
+              $"{(reached ? "PASS" : "需要下一条标定指令")}。"
+            : $"钩爪运动结束（未使用 TOF）：目标 {targetTravelMm:0.0} mm，" +
+              $"编码器位移 {positionTravel:0}，" +
+              $"{(reached ? "PASS" : "未达到编码器目标")}。");
+        return result;
+    }
+
+    private async Task<MoveResult> MoveByTofStopControlCoreAsync(
+        int deviceId,
+        double targetDistanceMm,
+        uint speed,
+        uint acceleration,
+        ushort wheelHundredths,
+        CancellationToken token)
+    {
+        _ = wheelHundredths;
+        var frontBackTofId = tofFrontBackDeviceId;
+        var startMeasurement = await GetFreshTofMeasurementAsync(
+            frontBackTofId,
+            token);
+        if (startMeasurement is null || !startMeasurement.Valid)
+        {
+            throw new InvalidOperationException(
+                $"TOF {frontBackTofId} 没有有效的前后距离，无法按测距控制运动。");
+        }
+
+        var targetTravelMm = Math.Abs(targetDistanceMm);
+        if (targetTravelMm < 0.1)
+        {
+            throw new ArgumentException("目标距离过小。");
+        }
+
+        var motorSign = Math.Sign(targetDistanceMm);
+        var startDistanceMm = startMeasurement.DistanceMillimeters;
+        var startPosition = await QueryPositionAsync(deviceId, token)
+            ?? throw new InvalidOperationException(
+                $"设备号 {deviceId} 没有位置反馈，不能运动。");
+        var motorNumber = motorNumberByDevice.TryGetValue(
+            deviceId,
+            out var knownMotorNumber)
+            ? knownMotorNumber
+            : Math.Clamp(deviceId, 0, 15);
+
+        await SendAsync(
+            MotorProtocol.BuildTorqueConfiguration(
+                deviceId,
+                (int)torqueLevel.Value,
+                motorNumber,
+                directionBit.Checked),
+            true,
+            token);
+        await Task.Delay(80, token);
+        await SendAsync(
+            MotorProtocol.BuildSpeed(
+                speed,
+                deviceId,
+                ByteOrderMode.LittleEndian),
+            true,
+            token);
+        await SendAsync(
+            MotorProtocol.BuildAcceleration(
+                acceleration,
+                deviceId,
+                ByteOrderMode.LittleEndian),
+            true,
+            token);
+        await SendAsync(
+            MotorProtocol.BuildEnable(deviceId, true),
+            true,
+            token);
+        await Task.Delay(80, token);
+
+        var speedMillimetersPerSecond = Math.Max(1.0, speed / 10.0);
+        var accelerationMillimetersPerSecond2 = Math.Max(
+            1.0,
+            acceleration / 10.0);
+        var brakingDistanceMm =
+            speedMillimetersPerSecond * speedMillimetersPerSecond /
+            (2.0 * accelerationMillimetersPerSecond2);
+        var stopLeadMm = Math.Clamp(
+            brakingDistanceMm,
+            1.0,
+            Math.Max(2.0, targetTravelMm * 0.25));
+        var runwayMm = Math.Max(1000.0, targetTravelMm * 10.0);
+        var runwayTenths = checked((int)Math.Round(
+            motorSign * runwayMm * 10.0,
+            MidpointRounding.AwayFromZero));
+        var timeout = TimeSpan.FromSeconds(
+            Math.Clamp(
+                targetTravelMm / speedMillimetersPerSecond +
+                speedMillimetersPerSecond / accelerationMillimetersPerSecond2 +
+                3.0,
+                3.0,
+                30.0));
+        var startedAt = DateTimeOffset.Now;
+        var lastLogAt = DateTimeOffset.MinValue;
+        var lastValidTofAt = startedAt;
+        var previousTravelMm = 0.0;
+        var previousSampleAt = startedAt;
+        var currentTravelMm = 0.0;
+        var currentPosition = startPosition;
+        var lastObservedPosition = startPosition;
+        var lastPositionChangeAt = startedAt;
+        var lastRunwaySentAt = startedAt;
+        var adaptiveTargetIssued = false;
+        var reached = false;
+        var targetAcknowledgement = false;
+        var targetStart = FrameCount();
+
+        try
+        {
+            AddLog(
+                $"TOF 行程控制开始：电机 0x{deviceId:X2}，起点 " +
+                $"{startDistanceMm:0.0} mm，目标 {targetTravelMm:0.0} mm，" +
+                $"速度 {speed / 10000.0:0.####} m/s，加速度 " +
+                $"{acceleration / 10000.0:0.####} m/s²。");
+            await SendAsync(
+                MotorProtocol.BuildTargetPosition(
+                    runwayTenths,
+                    deviceId,
+                    MotorProtocol.RelativeTarget,
+                    ByteOrderMode.LittleEndian),
+                true,
+                token);
+
+            for (var attempt = 0;
+                 DateTimeOffset.Now - startedAt < timeout;
+                 attempt++)
+            {
+                token.ThrowIfCancellationRequested();
+                var queryStartedAt = DateTimeOffset.Now;
+                await SendAsync(
+                    Tof8Protocol.BuildMeasurementRequest(frontBackTofId),
+                    false,
+                    token);
+                await Task.Delay(35, token);
+                var current = GetLatestTofMeasurement(frontBackTofId);
+                var sampledAt = DateTimeOffset.Now;
+                if (current is null ||
+                    current.ReceivedAt < queryStartedAt)
+                {
+                    if (sampledAt - lastValidTofAt >
+                        TimeSpan.FromMilliseconds(500))
+                    {
+                        throw new TimeoutException(
+                            $"TOF {frontBackTofId} 在中途失去有效数据，已停止运动。");
+                    }
+
+                    continue;
+                }
+
+                if (current is { Valid: true })
+                {
+                    lastValidTofAt = sampledAt;
+                    currentTravelMm = Math.Abs(
+                        current.DistanceMillimeters - startDistanceMm);
+                    var sampleSeconds = Math.Max(
+                        0.001,
+                        (sampledAt - previousSampleAt).TotalSeconds);
+                    var rateMmPerSecond = Math.Abs(
+                        currentTravelMm - previousTravelMm) / sampleSeconds;
+                    previousTravelMm = currentTravelMm;
+                    previousSampleAt = sampledAt;
+                    var predictedTravelMm =
+                        currentTravelMm + rateMmPerSecond * 0.08;
+                    if (predictedTravelMm >= targetTravelMm - stopLeadMm)
+                    {
+                        reached = true;
+                        break;
+                    }
+                }
+                else if (sampledAt - lastValidTofAt >
+                         TimeSpan.FromMilliseconds(500))
+                {
+                    throw new TimeoutException(
+                        $"TOF {frontBackTofId} 在中途失去有效数据，已停止运动。");
+                }
+
+                if (attempt % 4 == 0)
+                {
+                    var position = await QueryPositionAsync(deviceId, token);
+                    if (position is int value)
+                    {
+                        currentPosition = value;
+                        UpdateDevicePosition(deviceId, value);
+                        if (Math.Abs(value - lastObservedPosition) >=
+                            PositionTolerance)
+                        {
+                            lastObservedPosition = value;
+                            lastPositionChangeAt = sampledAt;
+                        }
+                    }
+                }
+
+                if (!adaptiveTargetIssued &&
+                    currentTravelMm >= Math.Max(5.0, targetTravelMm * 0.1) &&
+                    Math.Abs(currentPosition - startPosition) >= 200)
+                {
+                    var positionTravel = Math.Abs(
+                        currentPosition - startPosition);
+                    var millimetersPerCount = currentTravelMm / positionTravel;
+                    if (millimetersPerCount is >= 0.005 and <= 0.5)
+                    {
+                        var remainingCounts = checked((int)Math.Round(
+                            (targetTravelMm - currentTravelMm) /
+                            millimetersPerCount,
+                            MidpointRounding.AwayFromZero));
+                        var adaptiveTenths = checked(
+                            motorSign * remainingCounts);
+                        AddLog(
+                            $"按 TOF 标定剩余距离：{currentTravelMm:0.0}/" +
+                            $"{targetTravelMm:0.0} mm，" +
+                            $"换算比例 {millimetersPerCount:0.0000} mm/计数，" +
+                            $"修正目标 {adaptiveTenths}。");
+                        await SendAsync(
+                            MotorProtocol.BuildTargetPosition(
+                                adaptiveTenths,
+                                deviceId,
+                                MotorProtocol.RelativeTarget,
+                                ByteOrderMode.LittleEndian),
+                            true,
+                            token);
+                        adaptiveTargetIssued = true;
+                        lastPositionChangeAt = sampledAt;
+                        lastRunwaySentAt = sampledAt;
+                    }
+                }
+
+                if (sampledAt - lastPositionChangeAt >=
+                        TimeSpan.FromMilliseconds(600) &&
+                    sampledAt - lastRunwaySentAt >=
+                        TimeSpan.FromMilliseconds(600))
+                {
+                    AddLog(
+                        $"测距尚未到位，继续发送下一段平滑运行目标。");
+                    await SendAsync(
+                        MotorProtocol.BuildTargetPosition(
+                            runwayTenths,
+                            deviceId,
+                            MotorProtocol.RelativeTarget,
+                            ByteOrderMode.LittleEndian),
+                        true,
+                        token);
+                    lastRunwaySentAt = sampledAt;
+                    lastPositionChangeAt = sampledAt;
+                }
+
+                if (sampledAt - lastLogAt >= TimeSpan.FromMilliseconds(500))
+                {
+                    lastLogAt = sampledAt;
+                    AddLog(
+                        $"TOF 控距：{currentTravelMm:0.0}/{targetTravelMm:0.0} mm，" +
+                        $"编码器 {currentPosition - startPosition}，" +
+                        $"速度 {speed / 10000.0:0.####} m/s。");
+                }
+            }
+        }
+        finally
+        {
+            try
+            {
+                if (transport.IsConnected)
+                {
+                    await SendAsync(
+                        MotorProtocol.BuildTargetPosition(
+                            0,
+                            deviceId,
+                            MotorProtocol.RelativeTarget,
+                            ByteOrderMode.LittleEndian),
+                        true,
+                        CancellationToken.None);
+                    await Task.Delay(40, CancellationToken.None);
+                    await SendAsync(
+                        MotorProtocol.BuildEnable(deviceId, false),
+                        true,
+                        CancellationToken.None);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        await Task.Delay(220, token);
+        var finalPosition = await QueryPositionAsync(deviceId, token);
+        if (finalPosition is int finalValue)
+        {
+            currentPosition = finalValue;
+        }
+
+        var finalTof = await GetFreshTofMeasurementAsync(
+            frontBackTofId,
+            token,
+            maximumAgeMilliseconds: 300);
+        if (finalTof is { Valid: true })
+        {
+            currentTravelMm = Math.Abs(
+                finalTof.DistanceMillimeters - startDistanceMm);
+        }
+
+        targetAcknowledgement = FramesSince(targetStart).Any(frame =>
+            frame.Id == MotorProtocol.AckId &&
+            frame.Data.Length >= 3 &&
+            frame.Data[0] == 0x16 &&
+            frame.Data[1] == 0x04 &&
+            frame.Data[2] == deviceId);
+        if (targetAcknowledgement)
+        {
+            UpdateDeviceAck(deviceId, true);
+        }
+
+        reached = currentTravelMm >= targetTravelMm - 3.0;
+        var result = new MoveResult(
+            SelfMoved: currentTravelMm >= 1.0 ||
+                       Math.Abs(currentPosition - startPosition) >=
+                       PositionTolerance,
+            TargetReached: reached,
+            OtherMoved: false,
+            MovedDeviceIds: []);
+        AddLog(
+            $"TOF 行程控制结束：前后距离变化 " +
+            $"{currentTravelMm:0.0}/{targetTravelMm:0.0} mm，" +
+            $"编码器 {currentPosition - startPosition}，" +
+            $"{(reached ? "PASS" : "未达到目标距离")}。");
+        return result;
+    }
+
+    private async Task<MoveResult> MoveByWheelTargetCoreAsync(
+        int deviceId,
+        double targetDistanceMm,
+        uint speed,
+        uint acceleration,
+        ushort wheelHundredths,
+        CancellationToken token)
+    {
+        var frontBackTofId = tofFrontBackDeviceId;
+        var sideTofId = tofLeftDeviceId;
+        var startMeasurement = await GetFreshTofMeasurementAsync(
+            frontBackTofId,
+            token);
+        if (startMeasurement is null || !startMeasurement.Valid)
+        {
+            throw new InvalidOperationException(
+                $"TOF {frontBackTofId} 没有有效的前后距离，无法按测距闭环运动。");
+        }
+
+        var targetTravelMm = Math.Abs(targetDistanceMm);
+        var startDistanceMm = startMeasurement.DistanceMillimeters;
+        var targetTenths = checked((int)Math.Round(
+            targetDistanceMm * 10.0,
+            MidpointRounding.AwayFromZero));
+        var motorSign = Math.Sign(targetDistanceMm);
+        if (targetTenths == 0)
+        {
+            throw new ArgumentException("目标距离必须为非零值。");
+        }
+
+        var startPosition = await QueryPositionAsync(deviceId, token)
+            ?? throw new InvalidOperationException(
+                $"设备号 {deviceId} 没有位置反馈，不能运动。");
+        var motorNumber = motorNumberByDevice.TryGetValue(
+            deviceId,
+            out var knownMotorNumber)
+            ? knownMotorNumber
+            : Math.Clamp(deviceId, 0, 15);
+        await SendAsync(
+            MotorProtocol.BuildTorqueConfiguration(
+                deviceId,
+                (int)torqueLevel.Value,
+                motorNumber,
+                directionBit.Checked),
+            true,
+            token);
+        await Task.Delay(80, token);
+        for (var repeat = 0; repeat < 3; repeat++)
+        {
+            await SendAsync(
+                MotorProtocol.BuildWheelDiameter(deviceId, wheelHundredths),
+                true,
+                token);
+            await Task.Delay(20, token);
+        }
+
+        await SendAsync(
+            MotorProtocol.BuildSpeed(
+                speed,
+                deviceId,
+                ByteOrderMode.LittleEndian),
+            true,
+            token);
+        await SendAsync(
+            MotorProtocol.BuildAcceleration(
+                acceleration,
+                deviceId,
+                ByteOrderMode.LittleEndian),
+            true,
+            token);
+        await SendAsync(
+            MotorProtocol.BuildEnable(deviceId, true),
+            true,
+            token);
+        await Task.Delay(100, token);
+
+        var startedAt = DateTimeOffset.Now;
+        var speedMillimetersPerSecond = Math.Max(1.0, speed / 10.0);
+        var timeout = TimeSpan.FromSeconds(
+            Math.Clamp(
+                (targetTravelMm / speedMillimetersPerSecond) * 2.0 + 8.0,
+                12.0,
+                180.0));
+        var lastLogAt = DateTimeOffset.MinValue;
+        var currentTravelMm = 0.0;
+        var currentPosition = startPosition;
+        var targetAcknowledgement = false;
+        var targetStart = FrameCount();
+        try
+        {
+            AddLog(
+                $"TOF 闭环开始：电机 0x{deviceId:X2}，前后 TOF 0x{frontBackTofId:X2}，" +
+                $"起点 {startDistanceMm:0.0} mm，目标变化 {targetTravelMm:0.0} mm，" +
+                $"目标计数 {targetTenths}。");
+            await SendAsync(
+                MotorProtocol.BuildTargetPosition(
+                    targetTenths,
+                    deviceId,
+                    MotorProtocol.RelativeTarget,
+                    ByteOrderMode.LittleEndian),
+                true,
+                token);
+
+            for (var attempt = 0;
+                 DateTimeOffset.Now - startedAt < timeout;
+                 attempt++)
+            {
+                token.ThrowIfCancellationRequested();
+                await Task.Delay(100, token);
+                var position = await QueryPositionAsync(deviceId, token);
+                if (position is int value)
+                {
+                    currentPosition = value;
+                    UpdateDevicePosition(deviceId, value);
+                }
+
+                if (attempt % 3 == 0)
+                {
+                    await GetFreshTofMeasurementAsync(
+                        frontBackTofId,
+                        token,
+                        maximumAgeMilliseconds: 200);
+                }
+
+                var current = GetLatestTofMeasurement(frontBackTofId);
+                if (current is { Valid: true })
+                {
+                    currentTravelMm = Math.Abs(
+                        current.DistanceMillimeters - startDistanceMm);
+                }
+
+                if (DateTimeOffset.Now - lastLogAt >= TimeSpan.FromSeconds(1))
+                {
+                    lastLogAt = DateTimeOffset.Now;
+                    var side = GetLatestTofMeasurement(sideTofId);
+                    AddLog(
+                        $"TOF 闭环：前后 " +
+                        $"{(current is { Valid: true }
+                            ? $"{current.DistanceMillimeters:0.0} mm"
+                            : "无有效数据")}，" +
+                        $"变化 {currentTravelMm:0.0}/{targetTravelMm:0.0} mm，" +
+                        $"电机位移 {currentPosition - startPosition}/{targetTenths}，" +
+                        $"左侧 {(side is { Valid: true }
+                            ? $"{side.DistanceMillimeters:0.0} mm"
+                            : "无有效数据")}。");
+                }
+
+                var motorMoved = currentPosition - startPosition;
+                var positionReached = targetTenths > 0
+                    ? motorMoved >= targetTenths - PositionTolerance
+                    : motorMoved <= targetTenths + PositionTolerance;
+                if (positionReached ||
+                    currentTravelMm >= targetTravelMm - 2.0)
+                {
+                    break;
+                }
+            }
+
+            await Task.Delay(150, token);
+            var finalPosition = await QueryPositionAsync(deviceId, token);
+            if (finalPosition is int finalValue)
+            {
+                currentPosition = finalValue;
+            }
+
+            var finalTof = await GetFreshTofMeasurementAsync(
+                frontBackTofId,
+                token,
+                maximumAgeMilliseconds: 300);
+            var hasFinalTof = finalTof is { Valid: true };
+            if (finalTof is { Valid: true })
+            {
+                currentTravelMm = Math.Abs(
+                    finalTof.DistanceMillimeters - startDistanceMm);
+            }
+
+            var measuredRatio = targetTravelMm > 0
+                ? currentTravelMm / targetTravelMm
+                : 0;
+            if (currentTravelMm < targetTravelMm - 2.0 &&
+                measuredRatio is >= 0.15 and <= 1.5)
+            {
+                var remainingMm = targetTravelMm - currentTravelMm;
+                var correctionMm = Math.Min(
+                    remainingMm / measuredRatio,
+                    targetTravelMm * 2.5);
+                var correctionTenths = checked((int)Math.Round(
+                    motorSign * correctionMm * 10.0,
+                    MidpointRounding.AwayFromZero));
+                var correctionStartPosition = currentPosition;
+                AddLog(
+                    $"TOF 距离不足，执行一次平滑补程：实测 " +
+                    $"{currentTravelMm:0.0}/{targetTravelMm:0.0} mm，" +
+                    $"补发 {correctionTenths} 计数。");
+                await SendAsync(
+                    MotorProtocol.BuildTargetPosition(
+                        correctionTenths,
+                        deviceId,
+                        MotorProtocol.RelativeTarget,
+                        ByteOrderMode.LittleEndian),
+                    true,
+                    token);
+
+                var correctionStartedAt = DateTimeOffset.Now;
+                var correctionTimeout = TimeSpan.FromSeconds(
+                    Math.Clamp(
+                        (correctionMm / speedMillimetersPerSecond) * 2.0 + 8.0,
+                        12.0,
+                        180.0));
+                lastLogAt = DateTimeOffset.MinValue;
+                for (var attempt = 0;
+                     DateTimeOffset.Now - correctionStartedAt < correctionTimeout;
+                     attempt++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    await Task.Delay(100, token);
+                    var position = await QueryPositionAsync(deviceId, token);
+                    if (position is int value)
+                    {
+                        currentPosition = value;
+                        UpdateDevicePosition(deviceId, value);
+                    }
+
+                    if (attempt % 3 == 0)
+                    {
+                        await GetFreshTofMeasurementAsync(
+                            frontBackTofId,
+                            token,
+                            maximumAgeMilliseconds: 200);
+                    }
+
+                    var current = GetLatestTofMeasurement(frontBackTofId);
+                    if (current is { Valid: true })
+                    {
+                        currentTravelMm = Math.Abs(
+                            current.DistanceMillimeters - startDistanceMm);
+                    }
+
+                    if (DateTimeOffset.Now - lastLogAt >= TimeSpan.FromSeconds(1))
+                    {
+                        lastLogAt = DateTimeOffset.Now;
+                        AddLog(
+                            $"TOF 补程：变化 {currentTravelMm:0.0}/{targetTravelMm:0.0} mm，" +
+                            $"电机位移 {currentPosition - correctionStartPosition}/" +
+                            $"{correctionTenths}。");
+                    }
+
+                    var correctionMoved = currentPosition - correctionStartPosition;
+                    var correctionReached = correctionTenths > 0
+                        ? correctionMoved >= correctionTenths - PositionTolerance
+                        : correctionMoved <= correctionTenths + PositionTolerance;
+                    if (correctionReached ||
+                        currentTravelMm >= targetTravelMm - 2.0)
+                    {
+                        break;
+                    }
+                }
+
+                await Task.Delay(150, token);
+                var correctedPosition = await QueryPositionAsync(deviceId, token);
+                if (correctedPosition is int correctedValue)
+                {
+                    currentPosition = correctedValue;
+                }
+
+                var correctedTof = await GetFreshTofMeasurementAsync(
+                    frontBackTofId,
+                    token,
+                    maximumAgeMilliseconds: 300);
+                hasFinalTof = correctedTof is { Valid: true };
+                if (correctedTof is { Valid: true })
+                {
+                    currentTravelMm = Math.Abs(
+                        correctedTof.DistanceMillimeters - startDistanceMm);
+                }
+            }
+
+            targetAcknowledgement = FramesSince(targetStart).Any(frame =>
+                frame.Id == MotorProtocol.AckId &&
+                frame.Data.Length >= 3 &&
+                frame.Data[0] == 0x16 &&
+                frame.Data[1] == 0x04 &&
+                frame.Data[2] == deviceId);
+            var motorMovedTenths = currentPosition - startPosition;
+            var finalPositionReached = targetTenths > 0
+                ? motorMovedTenths >= targetTenths - PositionTolerance
+                : motorMovedTenths <= targetTenths + PositionTolerance;
+            var tofReached = currentTravelMm >= targetTravelMm - 2.0;
+            var reached = hasFinalTof
+                ? tofReached
+                : finalPositionReached;
+            var result = new MoveResult(
+                SelfMoved: Math.Abs(motorMovedTenths) >= PositionTolerance ||
+                           currentTravelMm >= 1.0,
+                TargetReached: reached,
+                OtherMoved: false,
+                MovedDeviceIds: []);
+            if (targetAcknowledgement)
+            {
+                UpdateDeviceAck(deviceId, true);
+            }
+
+            AddLog(
+                $"TOF 闭环结束：电机 0x{deviceId:X2}，前后距离变化 " +
+                $"{currentTravelMm:0.0}/{targetTravelMm:0.0} mm，" +
+                $"编码器位移 {motorMovedTenths}/{targetTenths}，" +
+                $"{(reached ? "PASS" : "超时未到目标")}。");
+            return result;
+        }
+        finally
+        {
+            try
+            {
+                await SendAsync(
+                    MotorProtocol.BuildEnable(deviceId, false),
+                    true,
+                    CancellationToken.None);
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private async Task<Tof8Measurement?> GetFreshTofMeasurementAsync(
+        int deviceId,
+        CancellationToken token,
+        int maximumAgeMilliseconds = 900)
+    {
+        for (var attempt = 0; attempt < 16; attempt++)
+        {
+            var measurement = GetLatestTofMeasurement(deviceId);
+            if (measurement is not null &&
+                DateTimeOffset.Now - measurement.ReceivedAt <=
+                TimeSpan.FromMilliseconds(maximumAgeMilliseconds))
+            {
+                return measurement;
+            }
+
+            await SendAsync(
+                Tof8Protocol.BuildMeasurementRequest(deviceId),
+                false,
+                token);
+            await Task.Delay(90, token);
+        }
+
+        return null;
+    }
+
+    private Tof8Measurement? GetLatestTofMeasurement(int deviceId)
+    {
+        lock (tofGate)
+        {
+            return latestTofByDevice.GetValueOrDefault(deviceId);
+        }
+    }
+
+    private Tof8Measurement? GetLatestValidTofMeasurement(int deviceId)
+    {
+        lock (tofGate)
+        {
+            return latestValidTofByDevice.GetValueOrDefault(deviceId);
+        }
+    }
+
+    private void UpdateMovingArmTofDisplay(double currentDistanceMm)
+    {
+        lock (tofGate)
+        {
+            if (movingArmTofOriginMm is not double originMm)
+            {
+                return;
+            }
+
+            movingArmTofNetMm = originMm - currentDistanceMm;
+        }
+
+        RefreshMotorCards();
+    }
+
+    private void UpdateConveyorTofDisplay(double currentDistanceMm)
+    {
+        lock (tofGate)
+        {
+            if (conveyorTofOriginMm is not double originMm)
+            {
+                return;
+            }
+
+            conveyorTofNetMm = originMm - currentDistanceMm;
+        }
+
+        RefreshMotorCards();
+    }
+
+    private void SetConveyorTofReference(double distanceMm)
+    {
+        lock (tofGate)
+        {
+            conveyorTofOriginMm = distanceMm;
+            conveyorTofNetMm = 0.0;
+        }
+
+        RefreshMotorCards();
+    }
+
+    private async Task UpdateMovingArmDistanceAfterMotionAsync(
+        CancellationToken token)
+    {
+        var finalTof = await GetFreshTofMeasurementAsync(
+            tofFrontBackDeviceId,
+            token,
+            maximumAgeMilliseconds: 300);
+        if (finalTof is not { Valid: true })
+        {
+            return;
+        }
+
+        UpdateMovingArmTofDisplay(finalTof.DistanceMillimeters);
+    }
+
+    private void SetMovingArmTofReference(double distanceMm)
+    {
+        lock (tofGate)
+        {
+            movingArmTofOriginMm = distanceMm;
+            movingArmTofNetMm = 0.0;
+        }
+
+        RefreshMotorCards();
+    }
+
+    private void ClearMovingArmTofReference()
+    {
+        lock (tofGate)
+        {
+            movingArmTofOriginMm = null;
+            movingArmTofNetMm = null;
+            conveyorTofOriginMm = null;
+            conveyorTofNetMm = null;
+        }
+
+        RefreshMotorCards();
+    }
+
+    private async Task<MoveResult> MoveMotorCoreAsync(
+        int deviceId,
+        double targetValue,
+        uint speed,
+        uint acceleration,
+        ushort wheelHundredths,
+        CancellationToken token)
+    {
+        var isAngleMode = IsRotatingArmSlot(deviceId);
+        if (!isAngleMode)
+        {
+            return await MoveByCalibratedDistanceCoreAsync(
+                deviceId,
+                targetValue * 10.0,
+                speed,
+                acceleration,
+                wheelHundredths,
+                token);
+        }
+
+        var ids = GetActiveDeviceIds();
+        if (!ids.Contains(deviceId))
+        {
+            ids.Add(deviceId);
+        }
+
+        var positionsBefore = new Dictionary<int, int?>();
+        foreach (var id in ids)
+        {
+            positionsBefore[id] = await QueryPositionAsync(id, token);
+        }
+
+        if (positionsBefore[deviceId] is not int startPosition)
+        {
+            throw new InvalidOperationException($"设备号 {deviceId} 没有位置反馈，不能运动。");
+        }
+
+        var targetTenths = isAngleMode
+            ? RotatingArmKinematics.OutputAngleToCounts(targetValue)
+            : checked((int)Math.Round(
+                targetValue * 10.0,
+                MidpointRounding.AwayFromZero));
+        if (targetTenths == 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(targetValue),
+                "动作值换算后不能为 0。");
+        }
+
+        var motorNumber = motorNumberByDevice.TryGetValue(
+            deviceId,
+            out var knownMotorNumber)
+            ? knownMotorNumber
+            : (int)targetMotorNumber.Value;
+        await SendAsync(
+            MotorProtocol.BuildTorqueConfiguration(
+                deviceId,
+                (int)torqueLevel.Value,
+                motorNumber,
+                directionBit.Checked),
+            true,
+            token);
+        AddLog(
+            $"设备号 {deviceId} 写入力矩 {torqueLevel.Value:0}/15，" +
+            $"马达号 {motorNumber}。");
+        await Task.Delay(100, token);
+
+        for (var index = 0; index < 3; index++)
+        {
+            await SendAsync(
+                MotorProtocol.BuildWheelDiameter(deviceId, wheelHundredths),
+                true,
+                token);
+            await Task.Delay(20, token);
+        }
+
+        await SendAsync(
+            MotorProtocol.BuildSpeed(speed, deviceId, ByteOrderMode.LittleEndian),
+            true,
+            token);
+        await SendAsync(
+            MotorProtocol.BuildAcceleration(acceleration, deviceId, ByteOrderMode.LittleEndian),
+            true,
+            token);
+        await SendAsync(MotorProtocol.BuildEnable(deviceId, true), true, token);
+        await Task.Delay(100, token);
+
+        int? lastPosition = startPosition;
+        var targetAcknowledgement = false;
+        var targetStart = FrameCount();
+        try
+        {
+            AddLog(
+                $"设备号 {deviceId} 开始动作 " +
+                $"{(isAngleMode
+                    ? $"输出端 {targetValue:0.###}°（电机侧 " +
+                      $"{RotatingArmKinematics.OutputAngleToMotorAngle(targetValue):0.###}°，" +
+                      $"减速比 {RotatingArmKinematics.GearRatio:0.###}:1）"
+                    : $"{targetValue:0.###} mm")}，" +
+                $"目标计数 {targetTenths}，速度 {speed / 10000.0:0.####} m/s。");
+            await SendAsync(
+                MotorProtocol.BuildTargetPosition(
+                    targetTenths,
+                    deviceId,
+                    MotorProtocol.RelativeTarget,
+                    ByteOrderMode.LittleEndian),
+                true,
+                token);
+
+            for (var attempt = 0; attempt < 350; attempt++)
+            {
+                await Task.Delay(100, token);
+                if (!targetAcknowledgement)
+                {
+                    targetAcknowledgement = FramesSince(targetStart).Any(frame =>
+                        frame.Id == MotorProtocol.AckId &&
+                        frame.Data.Length >= 3 &&
+                        frame.Data[0] == 0x16 &&
+                        frame.Data[1] == 0x04 &&
+                        frame.Data[2] == deviceId);
+                }
+
+                var current = await QueryPositionAsync(deviceId, token);
+                if (current is int value)
+                {
+                    lastPosition = value;
+                    var moved = value - startPosition;
+                    if (attempt % 10 == 0)
+                    {
+                        workState.Text =
+                            $"设备号 {deviceId}：位置 {value}，位移 {moved}/{targetTenths}";
+                    }
+
+                    var reached = targetTenths > 0
+                        ? moved >= targetTenths - PositionTolerance
+                        : moved <= targetTenths + PositionTolerance;
+                    if (reached)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            try
+            {
+                await SendAsync(MotorProtocol.BuildEnable(deviceId, false), true, CancellationToken.None);
+            }
+            catch
+            {
+            }
+        }
+
+        await Task.Delay(180, token);
+        var selfAfter = await QueryPositionAsync(deviceId, token);
+        var selfDelta = selfAfter - startPosition;
+        var movedIds = new List<int>();
+        foreach (var otherId in ids.Where(id => id != deviceId))
+        {
+            var before = positionsBefore[otherId];
+            var after = await QueryPositionAsync(otherId, token);
+            if (before is int beforeValue &&
+                after is int afterValue &&
+                Math.Abs(afterValue - beforeValue) > PositionTolerance)
+            {
+                movedIds.Add(otherId);
+            }
+        }
+
+        if (selfAfter is int finalPosition)
+        {
+            UpdateDevicePosition(deviceId, finalPosition);
+        }
+        if (targetAcknowledgement)
+        {
+            UpdateDeviceAck(deviceId, true);
+        }
+
+        var selfMoved = Math.Abs(selfDelta ?? 0) >= 10;
+        var targetReached = Math.Abs(selfDelta ?? 0) >= Math.Abs(targetTenths) - 30;
+        var result = new MoveResult(
+            selfMoved,
+            targetReached,
+            movedIds.Count > 0,
+            movedIds);
+        var resultText = !selfMoved
+            ? "未检测到运动"
+            : movedIds.Count > 0
+                ? "发生联动，请复查"
+                : targetReached
+                    ? "PASS"
+                    : "已运动，但未达到目标距离";
+        AddLog(
+            $"设备号 {deviceId} 结果：{startPosition} → {(selfAfter?.ToString() ?? "无反馈")}，" +
+            $"位移 {selfDelta}；其他移动设备 " +
+            $"{(movedIds.Count == 0 ? "无" : string.Join(", ", movedIds))}。" +
+            $" {resultText}");
+        return result;
+    }
+
+    private async Task<bool> WaitForMotorAsync(int deviceId, CancellationToken token)
+    {
+        var heartbeatId = checked((uint)(0x0380 + deviceId));
+        for (var attempt = 0; attempt < 25; attempt++)
+        {
+            var start = FrameCount();
+            await SendAsync(MotorProtocol.BuildPositionQuery(deviceId), true, token);
+            await Task.Delay(100, token);
+            if (FramesSince(start).Any(frame =>
+                    frame.Id == heartbeatId ||
+                    (frame.Id == MotorProtocol.QueryResponseId &&
+                     frame.Data.Length >= 2 &&
+                     frame.Data[0] == deviceId &&
+                     frame.Data[1] == MotorProtocol.QueryPositionCommand)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private async Task<int?> QueryPositionAsync(int deviceId, CancellationToken token)
+    {
+        var start = FrameCount();
+        await SendAsync(MotorProtocol.BuildPositionQuery(deviceId), false, token);
+        await Task.Delay(180, token);
+        var frame = FramesSince(start).LastOrDefault(candidate =>
+            candidate.Id == MotorProtocol.QueryResponseId &&
+            candidate.Data.Length >= 6 &&
+            candidate.Data[0] == deviceId &&
+            candidate.Data[1] == MotorProtocol.QueryPositionCommand);
+        if (frame is null)
+        {
+            return null;
+        }
+
+        var position = BinaryPrimitives.ReadInt32LittleEndian(frame.Data.AsSpan(2, 4));
+        UpdateDevicePosition(deviceId, position);
+        return position;
+    }
+
+    private async Task StopAllAsync()
+    {
+        if (!transport.IsConnected)
+        {
+            return;
+        }
+
+        operationCancellation?.Cancel();
+        await TryReleaseAllAsync(log: true);
+        workState.Text = "已向在线设备发送释放命令。";
+    }
+
+    private async Task ZeroPositionsAsync()
+    {
+        if (busy || !transport.IsConnected)
+        {
+            return;
+        }
+
+        var ids = GetActiveDeviceIds()
+            .Where(deviceId => !IsGripperSlot(deviceId))
+            .ToList();
+        if (ids.Count == 0)
+        {
+            MessageBox.Show(
+                this,
+                "没有可预置零点的在线电机；钩爪不会执行位置预置。",
+                "没有可用电机");
+            return;
+        }
+
+        if (MessageBox.Show(
+                this,
+                "将把以下设备号的当前位置定义为初始点 0，不驱动电机：\n" +
+                string.Join(", ", ids.Select(id => $"0x{id:X2}")) +
+                $"\n\n钩爪（设备号 {GripperDeviceId}）不参与位置预置。确认继续？",
+                "初始化位置",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Information,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        using var operation = CancellationTokenSource.CreateLinkedTokenSource(
+            lifetimeCancellation.Token);
+        operationCancellation = operation;
+        busy = true;
+        UpdateControlState();
+        try
+        {
+            double? tofOriginMm = null;
+            var movingArmDeviceId = Enumerable.Range(1, MotorCount)
+                .FirstOrDefault(IsMovingArmSlot);
+            if (movingArmDeviceId != 0 &&
+                ids.Contains(movingArmDeviceId))
+            {
+                var measurement = await GetFreshTofMeasurementAsync(
+                    tofFrontBackDeviceId,
+                    operation.Token);
+                if (measurement is null || !measurement.Valid)
+                {
+                    throw new InvalidOperationException(
+                        $"TOF {tofFrontBackDeviceId} 没有有效的前后距离，" +
+                        "无法建立移动机械臂零点。");
+                }
+
+                tofOriginMm = measurement.DistanceMillimeters;
+            }
+
+            foreach (var deviceId in ids)
+            {
+                await SendAsync(
+                    MotorProtocol.BuildTargetPosition(
+                        0,
+                        deviceId,
+                        MotorProtocol.PresetCurrentPosition,
+                        ByteOrderMode.LittleEndian),
+                    true,
+                    operation.Token);
+                await Task.Delay(30, operation.Token);
+                UpdateDevicePosition(deviceId, 0);
+            }
+
+            if (tofOriginMm is double originMm)
+            {
+                SetMovingArmTofReference(originMm);
+            }
+
+            initialPositionPreset =
+                ids.Contains(MovingArmDeviceId) &&
+                ids.Contains(RotatingArmDeviceId) &&
+                ids.Contains(RightConveyorDeviceId) &&
+                ids.Contains(LeftConveyorDeviceId);
+            workState.Text =
+                "位置预置完成：移动机械臂已记录 TOF 起始距离并显示 0.00 cm；" +
+                (initialPositionPreset
+                    ? "五轴初始位置已建立，可执行一键取货。"
+                    : "部分电机不在线，一键取货暂不可用。");
+            AddLog(workState.Text);
+        }
+        catch (OperationCanceledException)
+        {
+            AddLog("位置预置已取消。");
+        }
+        catch (Exception exception)
+        {
+            workState.Text = $"位置预置失败：{exception.Message}";
+            AddLog($"位置预置失败：{exception.Message}");
+            MessageBox.Show(
+                this,
+                exception.Message,
+                "位置预置失败",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error);
+        }
+        finally
+        {
+            busy = false;
+            operationCancellation = null;
+            UpdateControlState();
+        }
+    }
+
+    private async Task TryReleaseAllAsync(bool log)
+    {
+        if (!transport.IsConnected)
+        {
+            return;
+        }
+
+        var ids = GetActiveDeviceIds()
+            .Concat(motorNumberByDevice.Keys)
+            .Distinct()
+            .OrderBy(id => id)
+            .ToList();
+        foreach (var deviceId in ids)
+        {
+            try
+            {
+                await transport.SendFrameAsync(
+                    MotorProtocol.BuildEnable(deviceId, false),
+                    CancellationToken.None);
+                if (log)
+                {
+                    AddLog($"已释放设备号 {deviceId}。");
+                }
+            }
+            catch (Exception exception)
+            {
+                if (log)
+                {
+                    AddLog($"释放设备号 {deviceId} 失败：{exception.Message}");
+                }
+            }
+        }
+    }
+
+    private async Task SendAsync(CanFrame frame, bool logTx, CancellationToken token)
+    {
+        if (logTx)
+        {
+            AddLog($"TX  0x{frame.Id:X3} [{frame.Data.Length}] {Convert.ToHexString(frame.Data)}");
+        }
+
+        await transport.SendFrameAsync(frame, token);
+    }
+
+    private void OnFrameReceived(object? sender, CanFrame frame)
+    {
+        lock (framesGate)
+        {
+            frames.Add(frame);
+        }
+
+        if (Tof8Protocol.TryDecodeMeasurement(
+                frame,
+                DateTimeOffset.Now,
+                out var measurement))
+        {
+            UpdateTofMeasurement(measurement);
+            return;
+        }
+
+        if (Tof8Protocol.TryDecodeStatus(
+                frame,
+                DateTimeOffset.Now,
+                out var tofStatus) &&
+            ConsumeExpectedTofStatus(tofStatus))
+        {
+            PostToUi(() => UpdateTofStatus(tofStatus));
+            AddLog(
+                $"TOF8 0x{tofStatus.DeviceId:X2} 通道 {tofStatus.Channel}：" +
+                DescribeTofStatus(tofStatus));
+            return;
+        }
+
+        if (scanning || frame.Id is not (0x0312 or 0x041A or
+                >= 0x0100 and <= 0x017F))
+        {
+            return;
+        }
+
+        AddLog($"RX  0x{frame.Id:X3} [{frame.Data.Length}] {Convert.ToHexString(frame.Data)}");
+    }
+
+    private void UpdateTofMeasurement(Tof8Measurement measurement)
+    {
+        Tof8Measurement displayMeasurement;
+        lock (tofGate)
+        {
+            if (!measurement.Valid && !measurement.NewData)
+            {
+                return;
+            }
+
+            latestTofByDevice[measurement.DeviceId] = measurement;
+            if (measurement.Valid)
+            {
+                latestValidTofByDevice[measurement.DeviceId] = measurement;
+            }
+
+            displayMeasurement =
+                measurement.Valid ||
+                !latestValidTofByDevice.TryGetValue(
+                    measurement.DeviceId,
+                    out var previousValid)
+                    ? measurement
+                    : previousValid;
+        }
+
+        PostToUi(() =>
+        {
+            var isForwardBack =
+                measurement.DeviceId == tofFrontBackDeviceId;
+            var isLeft =
+                measurement.DeviceId == tofLeftDeviceId;
+            if (!isForwardBack && !isLeft)
+            {
+                return;
+            }
+
+            var hasPreviousValid = !measurement.Valid &&
+                                   displayMeasurement.Valid;
+            var positionName = isForwardBack ? "前后" : "左侧";
+            var metricLabel = isForwardBack
+                ? metricTofAValue
+                : metricTofBValue;
+            metricLabel.Text = displayMeasurement.Valid
+                ? $"{displayMeasurement.DistanceMillimeters:0.0} mm"
+                : "无效";
+            metricLabel.ForeColor = measurement.Valid
+                ? Theme.Text
+                : hasPreviousValid
+                    ? Theme.Warning
+                    : Theme.Danger;
+            UpdateTofPairStatus();
+            var frontBack = GetLatestValidTofMeasurement(
+                tofFrontBackDeviceId);
+            var left = GetLatestValidTofMeasurement(
+                tofLeftDeviceId);
+            distanceChart.Add(
+                frontBack is { Valid: true }
+                    ? frontBack.DistanceMillimeters
+                    : null,
+                left is { Valid: true }
+                    ? left.DistanceMillimeters
+                    : null);
+        });
+
+        lock (tofGate)
+        {
+            lastTofReportLogAtByDevice.TryGetValue(
+                measurement.DeviceId,
+                out var lastLogAt);
+            if (measurement.Kind == Tof8ReportKind.QueryResponse ||
+                measurement.ReceivedAt - lastLogAt >=
+                TimeSpan.FromMilliseconds(500))
+            {
+                lastTofReportLogAtByDevice[measurement.DeviceId] =
+                    measurement.ReceivedAt;
+                var text =
+                    $"TOF8 0x{measurement.DeviceId:X2} " +
+                    (measurement.Valid
+                        ? $"{measurement.DistanceMillimeters:0.0} mm"
+                        : "无效距离") +
+                    $" raw={measurement.RawDistance} new={(measurement.NewData ? 1 : 0)}";
+                AddLog(text);
+            }
+        }
+    }
+
+    private void UpdateTofPairStatus()
+    {
+        var frontBack = GetLatestTofMeasurement(tofFrontBackDeviceId);
+        var left = GetLatestTofMeasurement(tofLeftDeviceId);
+        static string Describe(Tof8Measurement? measurement)
+        {
+            if (measurement is null)
+            {
+                return "无应答";
+            }
+
+            return measurement.Valid ? "有效" : "无效";
+        }
+
+        tofStateValue.Text =
+            $"前后 0x{tofFrontBackDeviceId:X2} {Describe(frontBack)} / " +
+            $"左侧 0x{tofLeftDeviceId:X2} {Describe(left)}";
+        if (frontBack is { Valid: true } &&
+            left is { Valid: true })
+        {
+            tofStateValue.ForeColor = Theme.Positive;
+        }
+        else if (frontBack is null && left is null)
+        {
+            tofStateValue.ForeColor = Theme.Danger;
+        }
+        else
+        {
+            tofStateValue.ForeColor = Theme.Warning;
+        }
+    }
+
+    private void UpdateTofStatus(Tof8Status status)
+    {
+        tofStateValue.Text = DescribeTofStatus(status);
+        tofStateValue.ForeColor = status.Value == 0 &&
+                                  status.Channel is
+                                      Tof8Protocol.ResetSensorChannel or
+                                      Tof8Protocol.ResetMcuChannel
+            ? Theme.Positive
+            : Theme.Warning;
+    }
+
+    private static string DescribeTofStatus(Tof8Status status)
+    {
+        return status.Channel switch
+        {
+            Tof8Protocol.ResolutionChannel when status.Value == 16 =>
+                "分辨率 4×4",
+            Tof8Protocol.ResolutionChannel when status.Value == 64 =>
+                "分辨率 8×8",
+            Tof8Protocol.ResolutionChannel =>
+                $"分辨率代码 {status.Value}",
+            Tof8Protocol.FrequencyChannel => $"刷新频率 {status.Value} Hz",
+            Tof8Protocol.ContinuousSwitchChannel =>
+                status.Value == 1 ? "连续测距已开启" : "连续测距已关闭",
+            Tof8Protocol.ResetSensorChannel when status.Value == 0 =>
+                "VL53Lx 复位完成",
+            Tof8Protocol.ResetMcuChannel when status.Value == 0 =>
+                "MCU 复位完成",
+            _ => $"通道 {status.Channel} 返回 0x{status.Value:X2}"
+        };
+    }
+
+    private void OnLineReceived(object? sender, string line)
+    {
+        if (line.StartsWith("RX  ", StringComparison.Ordinal) ||
+            line.StartsWith("TX  ", StringComparison.Ordinal))
+        {
+            AppendRunLog(
+                $"{DateTime.Now:HH:mm:ss.fff}  {line}\r\n");
+            return;
+        }
+
+        AddLog(line);
+    }
+
+    private void OnTransportFaulted(object? sender, string message)
+    {
+        StopTofPolling();
+        operationCancellation?.Cancel();
+        AddLog(message);
+        PostToUi(() =>
+        {
+            connectionState.Text = "CAN 连接故障";
+            connectionState.ForeColor = Theme.Danger;
+            initialPositionPreset = false;
+            busy = false;
+            UpdateControlState();
+        });
+    }
+
+    private void AddSerialNumberItem(byte[] serialNumber)
+    {
+        var hex = Convert.ToHexString(serialNumber);
+        var item = new ListViewItem(hex) { Tag = serialNumber };
+        if (serialNumberToDevice.TryGetValue(hex, out var deviceId))
+        {
+            item.SubItems.Add(deviceId.ToString(CultureInfo.InvariantCulture));
+            item.SubItems.Add("已绑定");
+        }
+        else
+        {
+            item.SubItems.Add("--");
+            item.SubItems.Add("待绑定");
+        }
+
+        serialNumberList.Items.Add(item);
+    }
+
+    private void AddDeviceItem(
+        int deviceId,
+        bool heartbeat,
+        int? position,
+        bool ack)
+    {
+        var item = new ListViewItem(deviceId.ToString(CultureInfo.InvariantCulture))
+        {
+            Tag = deviceId
+        };
+        item.SubItems.Add(
+            motorNumberByDevice.TryGetValue(deviceId, out var motorNumber)
+                ? motorNumber.ToString(CultureInfo.InvariantCulture)
+                : "?");
+        item.SubItems.Add(heartbeat ? "是" : "否");
+        item.SubItems.Add(
+            position?.ToString(CultureInfo.InvariantCulture) ?? "--");
+        item.SubItems.Add(ack ? "是" : "--");
+        item.SubItems.Add(
+            serialNumberToDevice
+                .FirstOrDefault(pair => pair.Value == deviceId)
+                .Key ?? "--");
+        deviceList.Items.Add(item);
+        RefreshMotorCards();
+    }
+
+    private void AddOrUpdateDeviceItem(
+        int deviceId,
+        bool heartbeat,
+        int? position,
+        bool ack,
+        byte[]? serialNumber = null)
+    {
+        var item = deviceList.Items
+            .Cast<ListViewItem>()
+            .FirstOrDefault(candidate => candidate.Tag is int id && id == deviceId);
+        if (item is null)
+        {
+            item = new ListViewItem(deviceId.ToString(CultureInfo.InvariantCulture))
+            {
+                Tag = deviceId
+            };
+            item.SubItems.Add(
+                motorNumberByDevice.TryGetValue(deviceId, out var number)
+                    ? number.ToString(CultureInfo.InvariantCulture)
+                    : "?");
+            item.SubItems.Add("否");
+            item.SubItems.Add("--");
+            item.SubItems.Add("--");
+            item.SubItems.Add("--");
+            deviceList.Items.Add(item);
+        }
+
+        if (serialNumber is not null)
+        {
+            item.SubItems[5].Text = Convert.ToHexString(serialNumber);
+        }
+
+        item.SubItems[1].Text =
+            motorNumberByDevice.TryGetValue(deviceId, out var motorNumber)
+                ? motorNumber.ToString(CultureInfo.InvariantCulture)
+                : item.SubItems[1].Text;
+        if (heartbeat)
+        {
+            item.SubItems[2].Text = "是";
+        }
+
+        if (position is int value)
+        {
+            item.SubItems[3].Text = value.ToString(CultureInfo.InvariantCulture);
+        }
+
+        if (ack)
+        {
+            item.SubItems[4].Text = "是";
+        }
+
+        RefreshMotorCards();
+    }
+
+    private void UpdateDevicePosition(int deviceId, int position)
+    {
+        PostToUi(() =>
+        {
+            var item = deviceList.Items
+                .Cast<ListViewItem>()
+                .FirstOrDefault(candidate => candidate.Tag is int id && id == deviceId);
+            if (item is not null)
+            {
+                item.SubItems[3].Text = position.ToString(CultureInfo.InvariantCulture);
+            }
+
+            RefreshMotorCards();
+        });
+    }
+
+    private void UpdateDeviceAck(int deviceId, bool acknowledged)
+    {
+        PostToUi(() =>
+        {
+            var item = deviceList.Items
+                .Cast<ListViewItem>()
+                .FirstOrDefault(candidate => candidate.Tag is int id && id == deviceId);
+            if (item is not null)
+            {
+                item.SubItems[4].Text = acknowledged ? "是" : "--";
+            }
+
+            RefreshMotorCards();
+        });
+    }
+
+    private void OnSerialSelectionChanged()
+    {
+        if (serialNumberList.SelectedItems.Count != 1)
+        {
+            selectedSerialNumber.Text = "未选择 SN";
+            return;
+        }
+
+        var item = serialNumberList.SelectedItems[0];
+        selectedSerialNumber.Text = item.Text;
+        targetDeviceId.Value = selectedSlot;
+        targetMotorNumber.Value = selectedSlot;
+    }
+
+    private void OnDeviceSelectionChanged()
+    {
+        if (deviceList.SelectedItems.Count == 1 &&
+            deviceList.SelectedItems[0].Tag is int deviceId)
+        {
+            targetDeviceId.Value = deviceId;
+            if (motorNumberByDevice.TryGetValue(deviceId, out var motorNumber))
+            {
+                targetMotorNumber.Value = motorNumber;
+            }
+
+            SelectMotorSlot(deviceId, synchronizeDeviceList: false);
+        }
+    }
+
+    private void SelectMotorSlot(int slotNumber, bool synchronizeDeviceList = true)
+    {
+        if (slotNumber is < 1 or > MotorCount)
+        {
+            return;
+        }
+
+        if (IsConveyorSlot(slotNumber))
+        {
+            slotNumber = RightConveyorDeviceId;
+        }
+
+        selectedSlot = slotNumber;
+        selectedMotorTitle.Text = IsConveyorSlot(slotNumber)
+            ? "传送带"
+            : $"电机 {slotNumber} · {AxisRoleNames[slotNumber - 1]}";
+        metricSelectedMotorValue.Text = IsConveyorSlot(slotNumber)
+            ? $"传送带 / 0x{RightConveyorDeviceId:X2} + " +
+              $"0x{LeftConveyorDeviceId:X2}"
+            : $"{AxisRoleNames[slotNumber - 1]} / 0x{slotNumber:X2}";
+        targetDeviceId.Value = slotNumber;
+        targetMotorNumber.Value = slotNumber;
+        foreach (var card in motorCards)
+        {
+            card.Selected = card.SlotNumber == slotNumber ||
+                            (IsConveyorSlot(slotNumber) &&
+                             IsConveyorSlot(card.SlotNumber));
+        }
+        UpdateMotionMode();
+        UpdateControlState();
+
+        if (synchronizeDeviceList)
+        {
+            foreach (ListViewItem item in deviceList.Items)
+            {
+                item.Selected = item.Tag is int id &&
+                                (id == slotNumber ||
+                                 (IsConveyorSlot(slotNumber) &&
+                                  IsConveyorSlot(id)));
+            }
+        }
+    }
+
+    private void RefreshMotorCards()
+    {
+        var itemsByDevice = deviceList.Items
+            .Cast<ListViewItem>()
+            .Where(item => item.Tag is int)
+            .ToDictionary(item => (int)item.Tag!);
+        var onlineCount = itemsByDevice.Values.Count(IsOnline);
+        foreach (var card in motorCards)
+        {
+            if (IsConveyorSlot(card.SlotNumber))
+            {
+                if (card.SlotNumber == RightConveyorDeviceId)
+                {
+                    card.SetState(BuildConveyorCardState(itemsByDevice));
+                }
+
+                card.Selected = IsConveyorSlot(selectedSlot);
+                continue;
+            }
+
+            itemsByDevice.TryGetValue(card.SlotNumber, out var item);
+            if (item is null)
+            {
+                card.SetState(new MotorSlotState(
+                    Online: false,
+                    DeviceId: null,
+                    MotorNumber: null,
+                    Position: null,
+                    SerialNumber: null,
+                    StatusText: "未检测"));
+                card.Selected = card.SlotNumber == selectedSlot;
+                continue;
+            }
+
+            var serial = ReadSerial(item);
+            var online = IsOnline(item);
+            var status = item.SubItems[4].Text == "是"
+                ? "在线"
+                : online
+                    ? "在线"
+                    : "离线";
+            var position = ReadPosition(item);
+            var display = BuildMotorCardDisplay(card.SlotNumber, position);
+            card.SetState(new MotorSlotState(
+                Online: online,
+                DeviceId: card.SlotNumber,
+                MotorNumber: ReadMotorNumber(item),
+                Position: position,
+                SerialNumber: serial,
+                StatusText: status,
+                DisplayValue: display.Value,
+                MeasurementCaption: display.Caption));
+            card.Selected = card.SlotNumber == selectedSlot;
+        }
+
+        metricMotorValue.Text = $"{onlineCount}/{MotorCount} 在线";
+        metricMotorValue.ForeColor = onlineCount > 0
+            ? Theme.Text
+            : Theme.Muted;
+
+        static bool IsOnline(ListViewItem item)
+        {
+            return item.SubItems[2].Text == "是" ||
+                   item.SubItems[3].Text != "--";
+        }
+
+        static int? ReadPosition(ListViewItem item)
+        {
+            return int.TryParse(
+                item.SubItems[3].Text,
+                NumberStyles.Integer,
+                CultureInfo.InvariantCulture,
+                out var position)
+                ? position
+                : null;
+        }
+
+        static int? ReadMotorNumber(ListViewItem item)
+        {
+            return int.TryParse(
+                item.SubItems[1].Text,
+                NumberStyles.Integer,
+                CultureInfo.InvariantCulture,
+                out var motorNumber)
+                ? motorNumber
+                : null;
+        }
+
+        static string? ReadSerial(ListViewItem item)
+        {
+            return item.SubItems[5].Text == "--"
+                ? null
+                : item.SubItems[5].Text;
+        }
+    }
+
+    private MotorSlotState BuildConveyorCardState(
+        IReadOnlyDictionary<int, ListViewItem> itemsByDevice)
+    {
+        itemsByDevice.TryGetValue(RightConveyorDeviceId, out var rightItem);
+        itemsByDevice.TryGetValue(LeftConveyorDeviceId, out var leftItem);
+        var rightOnline = rightItem is not null && IsDeviceOnline(rightItem);
+        var leftOnline = leftItem is not null && IsDeviceOnline(leftItem);
+        var bothOnline = rightOnline && leftOnline;
+        var anyOnline = rightOnline || leftOnline;
+        var rightPosition = ReadDevicePosition(rightItem);
+        var leftPosition = ReadDevicePosition(leftItem);
+        var rightMotorNumber = ReadDeviceMotorNumber(rightItem);
+        var leftMotorNumber = ReadDeviceMotorNumber(leftItem);
+        var linkedSerialCount =
+            (ReadDeviceSerial(rightItem) is not null ? 1 : 0) +
+            (ReadDeviceSerial(leftItem) is not null ? 1 : 0);
+        var positionText =
+            $"L{leftPosition?.ToString(CultureInfo.InvariantCulture) ?? "—"} / " +
+            $"R{rightPosition?.ToString(CultureInfo.InvariantCulture) ?? "—"}";
+        string displayValue;
+        string measurementCaption;
+        lock (tofGate)
+        {
+            if (conveyorTofNetMm is double netMm)
+            {
+                displayValue =
+                    $"{netMm / 10.0:+0.00;-0.00;0.00} cm";
+                measurementCaption = "货物净位移 / cm · 左侧 TOF";
+            }
+            else
+            {
+                displayValue = positionText;
+                measurementCaption = "左侧 / 右侧位置 · 0.1 mm";
+            }
+        }
+
+        var status = bothOnline
+            ? "同步在线"
+            : anyOnline
+                ? "单侧在线"
+                : "离线";
+        return new MotorSlotState(
+            Online: bothOnline,
+            DeviceId: RightConveyorDeviceId,
+            MotorNumber: rightMotorNumber,
+            Position: rightPosition,
+            SerialNumber: ReadDeviceSerial(rightItem),
+            StatusText: status,
+            DisplayValue: displayValue,
+            MeasurementCaption: measurementCaption,
+            IdentityText:
+                $"设备 {RightConveyorDeviceId} + " +
+                $"{LeftConveyorDeviceId} · 马达 " +
+                $"{rightMotorNumber?.ToString(CultureInfo.InvariantCulture) ?? "—"} + " +
+                $"{leftMotorNumber?.ToString(CultureInfo.InvariantCulture) ?? "—"} · {status}",
+            SerialText: linkedSerialCount == 2
+                ? "SN 已关联 2 / 2"
+                : $"SN 已关联 {linkedSerialCount} / 2",
+            AccessibleDescription:
+                $"传送带，{status}，左侧位置 " +
+                $"{leftPosition?.ToString(CultureInfo.InvariantCulture) ?? "无"}，" +
+                $"右侧位置 " +
+                $"{rightPosition?.ToString(CultureInfo.InvariantCulture) ?? "无"}");
+
+        static bool IsDeviceOnline(ListViewItem item)
+        {
+            return item.SubItems[2].Text == "是" ||
+                   item.SubItems[3].Text != "--";
+        }
+
+        static int? ReadDevicePosition(ListViewItem? item)
+        {
+            return item is not null &&
+                   int.TryParse(
+                       item.SubItems[3].Text,
+                       NumberStyles.Integer,
+                       CultureInfo.InvariantCulture,
+                       out var position)
+                ? position
+                : null;
+        }
+
+        static int? ReadDeviceMotorNumber(ListViewItem? item)
+        {
+            return item is not null &&
+                   int.TryParse(
+                       item.SubItems[1].Text,
+                       NumberStyles.Integer,
+                       CultureInfo.InvariantCulture,
+                       out var motorNumber)
+                ? motorNumber
+                : null;
+        }
+
+        static string? ReadDeviceSerial(ListViewItem? item)
+        {
+            return item is null || item.SubItems[5].Text == "--"
+                ? null
+                : item.SubItems[5].Text;
+        }
+    }
+
+    private List<int> GetActiveDeviceIds()
+    {
+        return deviceList.Items
+            .Cast<ListViewItem>()
+            .Select(item => item.Tag)
+            .OfType<int>()
+            .Where(id => id is >= 1 and < 255)
+            .Distinct()
+            .OrderBy(id => id)
+            .ToList();
+    }
+
+    private bool TryReadMotion(
+        out double distance,
+        out uint speed,
+        out uint acceleration,
+        out ushort wheelHundredths,
+        bool showErrorDialog = true)
+    {
+        distance = 0;
+        speed = 0;
+        acceleration = 0;
+        wheelHundredths = 0;
+        void ShowInputError(string message)
+        {
+            AddLog(message);
+            workState.Text = message;
+            if (showErrorDialog)
+            {
+                MessageBox.Show(
+                    this,
+                    message,
+                    "参数错误");
+            }
+        }
+
+        double requestedTarget;
+        if (IsGripperSlot(selectedSlot))
+        {
+            var selectedState = clawMotionState.SelectedItem as string;
+            requestedTarget = selectedState switch
+            {
+                GripperExtendedState => GripperTravelCm,
+                GripperRetractedState => -GripperTravelCm,
+                GripperPartialRetractedState => -GripperPartialRetractTravelCm,
+                _ => throw new InvalidOperationException(
+                    "请选择钩爪运动状态。")
+            };
+        }
+        else if (!TryReadDouble(distanceMm, out requestedTarget) ||
+                 requestedTarget == 0)
+        {
+            ShowInputError("目标必须是非零数值。");
+            return false;
+        }
+
+        distance = requestedTarget;
+
+        double speedMetersPerSecondValue;
+        double accelerationMetersPerSecond2Value;
+        double wheelMm;
+        if (IsConveyorSlot(selectedSlot))
+        {
+            if (!TryReadPositiveDouble(
+                    conveyorSpeedMetersPerSecond,
+                    out var conveyorSpeed) ||
+                !TryReadPositiveDouble(
+                    conveyorAccelerationMetersPerSecond2,
+                    out var conveyorAcceleration) ||
+                !TryReadPositiveDouble(wheelDiameterMm, out wheelMm))
+            {
+                ShowInputError(
+                    "传送带速度、加速度和轮径必须是正数。");
+                return false;
+            }
+
+            speedMetersPerSecondValue = conveyorSpeed;
+            accelerationMetersPerSecond2Value = conveyorAcceleration;
+        }
+        else if (IsRotatingArmSlot(selectedSlot))
+        {
+            if (!TryReadPositiveDouble(
+                    speedMetersPerSecond,
+                    out var rotatingSpeed) ||
+                !TryReadPositiveDouble(
+                    accelerationMetersPerSecond2,
+                    out var rotatingAcceleration))
+            {
+                ShowInputError("速度和加速度必须是正数。");
+                return false;
+            }
+
+            speedMetersPerSecondValue = rotatingSpeed;
+            accelerationMetersPerSecond2Value = rotatingAcceleration;
+            wheelMm = RotatingArmKinematics.WheelDiameterMillimeters;
+        }
+        else if (!TryReadPositiveDouble(
+                     speedMetersPerSecond,
+                     out speedMetersPerSecondValue) ||
+                 !TryReadPositiveDouble(
+                     accelerationMetersPerSecond2,
+                     out accelerationMetersPerSecond2Value) ||
+                 !TryReadPositiveDouble(wheelDiameterMm, out wheelMm))
+        {
+            ShowInputError("速度、加速度和轮径必须是正数。");
+            return false;
+        }
+
+        speed = checked((uint)Math.Round(
+            speedMetersPerSecondValue * 10000.0,
+            MidpointRounding.AwayFromZero));
+        acceleration = checked((uint)Math.Round(
+            accelerationMetersPerSecond2Value * 10000.0,
+            MidpointRounding.AwayFromZero));
+        wheelHundredths = GetWheelHundredthsForSlot(selectedSlot, wheelMm);
+
+        return true;
+    }
+
+    private void UpdateMotionMode()
+    {
+        var isGripper = IsGripperSlot(selectedSlot);
+        var isAngle = IsRotatingArmSlot(selectedSlot);
+        var isConveyor = IsConveyorSlot(selectedSlot);
+        motionActionValue.Text = isAngle
+            ? "角度"
+            : isGripper
+                ? "状态"
+                : isConveyor
+                    ? "距离 (cm)"
+                    : "距离";
+        motionValueTitle.Text = isAngle
+            ? "目标输出角度(°)"
+            : isGripper
+                ? "运动状态"
+                : isConveyor
+                    ? "货物移动距离(cm)"
+                    : "目标距离(cm)";
+        distanceMm.PlaceholderText = isAngle
+            ? "如 90"
+            : isConveyor
+                ? "如 10；负值反向"
+                : "如 50";
+        distanceMm.Visible = !isGripper;
+        clawMotionState.Visible = isGripper;
+        conveyorSpeedTitle.Visible = isConveyor;
+        conveyorSpeedMetersPerSecond.Visible = isConveyor;
+        conveyorAccelerationTitle.Visible = isConveyor;
+        conveyorAccelerationMetersPerSecond2.Visible = isConveyor;
+        if (motionParameters is not null)
+        {
+            motionParameters.RowStyles[0].Height = isConveyor ? 38F : 0F;
+            motionParameters.RowStyles[1].Height = isConveyor ? 38F : 0F;
+        }
+
+        if (motionSectionTable is not null)
+        {
+            motionSectionTable.RowStyles[1].Height =
+                isConveyor ? 188F : 112F;
+            motionSectionTable.PerformLayout();
+        }
+
+        countsPerTurn.Enabled =
+            !busy && isAngle;
+    }
+
+    private (string? Value, string? Caption) BuildMotorCardDisplay(
+        int slotNumber,
+        int? position)
+    {
+        if (IsGripperSlot(slotNumber))
+        {
+            return (gripperState, "机械状态");
+        }
+
+        if (IsMovingArmSlot(slotNumber))
+        {
+            lock (tofGate)
+            {
+                if (movingArmTofNetMm is not double netMm)
+                {
+                    return ("—", "TOF 净位移 / cm（请先预置 0）");
+                }
+
+                return (
+                    $"{netMm / 10.0:+0.00;-0.00;0.00} cm",
+                    "TOF 净位移 / cm");
+            }
+        }
+
+        if (position is not int rawPosition)
+        {
+            return (null, null);
+        }
+
+        if (IsRotatingArmSlot(slotNumber))
+        {
+            var angle = RotatingArmKinematics.CountsToOutputAngle(
+                rawPosition);
+            return (
+                $"{angle:+0.0;-0.0;0.0}°",
+                $"当前输出角度 / 减速比 " +
+                $"{RotatingArmKinematics.GearRatio:0.###}:1");
+        }
+
+        return (null, null);
+    }
+
+    private static bool IsMovingArmSlot(int slotNumber)
+    {
+        return slotNumber == MovingArmDeviceId;
+    }
+
+    private static bool IsGripperSlot(int slotNumber)
+    {
+        return slotNumber == GripperDeviceId;
+    }
+
+    private static bool IsRightConveyorSlot(int slotNumber)
+    {
+        return slotNumber == RightConveyorDeviceId;
+    }
+
+    private static bool IsLeftConveyorSlot(int slotNumber)
+    {
+        return slotNumber == LeftConveyorDeviceId;
+    }
+
+    private static bool IsConveyorSlot(int slotNumber)
+    {
+        return IsRightConveyorSlot(slotNumber) ||
+               IsLeftConveyorSlot(slotNumber);
+    }
+
+    private static bool IsRotatingArmSlot(int slotNumber)
+    {
+        return slotNumber == RotatingArmDeviceId;
+    }
+
+    private static double GetWheelDiameterMmForSlot(
+        int slotNumber,
+        double configuredWheelMm)
+    {
+        return IsRotatingArmSlot(slotNumber)
+            ? RotatingArmKinematics.WheelDiameterMillimeters
+            : configuredWheelMm;
+    }
+
+    private static ushort GetWheelHundredthsForSlot(
+        int slotNumber,
+        double configuredWheelMm)
+    {
+        return checked((ushort)Math.Round(
+            GetWheelDiameterMmForSlot(slotNumber, configuredWheelMm) * 100.0,
+            MidpointRounding.AwayFromZero));
+    }
+
+    private static uint ParseMetersPerSecondToProtocol(
+        string text,
+        string name)
+    {
+        if (!double.TryParse(
+                text.Trim(),
+                NumberStyles.Float,
+                CultureInfo.InvariantCulture,
+                out var value) ||
+            !double.IsFinite(value) ||
+            value <= 0)
+        {
+            throw new FormatException($"{name}必须是大于 0 的数值。");
+        }
+
+        var protocolValue = Math.Round(
+            value * 10000.0,
+            MidpointRounding.AwayFromZero);
+        if (protocolValue > uint.MaxValue)
+        {
+            throw new OverflowException($"{name}超出协议允许范围。");
+        }
+
+        return checked((uint)protocolValue);
+    }
+
+    private static string ConvertLegacyMillimetersToMeters(string text)
+    {
+        if (!double.TryParse(
+                text.Trim(),
+                NumberStyles.Float,
+                CultureInfo.InvariantCulture,
+                out var millimetersPerSecond) ||
+            !double.IsFinite(millimetersPerSecond))
+        {
+            return text;
+        }
+
+        return (millimetersPerSecond / 1000.0).ToString(
+            "0.####",
+            CultureInfo.InvariantCulture);
+    }
+
+    private static bool TryReadDouble(TextBox box, out double value)
+    {
+        return double.TryParse(
+            box.Text.Trim(),
+            NumberStyles.Float,
+            CultureInfo.InvariantCulture,
+            out value) &&
+            double.IsFinite(value);
+    }
+
+    private static bool TryReadPositiveDouble(TextBox box, out double value)
+    {
+        return TryReadDouble(box, out value) && value > 0;
+    }
+
+    private int FrameCount()
+    {
+        lock (framesGate)
+        {
+            return frames.Count;
+        }
+    }
+
+    private IReadOnlyList<CanFrame> FramesSince(int index)
+    {
+        lock (framesGate)
+        {
+            return frames.Skip(index).ToArray();
+        }
+    }
+
+    private void AddLog(string text)
+    {
+        var line = $"{DateTime.Now:HH:mm:ss.fff}  {text}\r\n";
+        AppendRunLog(line);
+    }
+
+    private void AppendRunLog(string line)
+    {
+        try
+        {
+            lock (runLogGate)
+            {
+                File.AppendAllText(runLogPath, line);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private void PostToUi(Action action)
+    {
+        if (IsDisposed || Disposing)
+        {
+            return;
+        }
+
+        if (InvokeRequired)
+        {
+            try
+            {
+                BeginInvoke(action);
+            }
+            catch (InvalidOperationException)
+            {
+            }
+        }
+        else
+        {
+            action();
+        }
+    }
+
+    private void UpdateControlState()
+    {
+        var connected = transport.IsConnected;
+        portCombo.Enabled = !connected && !busy;
+        bitrateCombo.Enabled = !connected && !busy;
+        refreshButton.Enabled = !connected && !busy;
+        connectButton.Enabled = !busy;
+        connectButton.Text = connected ? "断开 CAN" : "连接 CAN";
+        initializeMotorsButton.Enabled = connected && !busy;
+        initializeMotorsButton.Text = initialized ? "重新初始化" : "初始化电机";
+        scanButton.Enabled = connected && !busy;
+        bindButton.Enabled = connected && !busy;
+        autoBindButton.Enabled = connected && !busy;
+        moveSelectedButton.Enabled = connected && initialized && !busy;
+        singleAxisJogButton.Enabled =
+            connected && initialized && !busy;
+        zeroPositionsButton.Enabled = connected && !busy;
+        takeGoodsButton.Enabled =
+            connected && initialized && !busy;
+        deliverGoodsButton.Enabled =
+            connected && initialized && !busy;
+        startTofButton.Enabled = connected && !busy;
+        stopTofButton.Enabled = connected && !busy;
+        resetTofButton.Enabled = connected && !busy;
+        tofRoiStart.Enabled = !busy;
+        tofRoiEnd.Enabled = !busy;
+        tofLightThreshold.Enabled = !busy;
+        tofRotation.Enabled = !busy;
+        tofMode.Enabled = !busy;
+        tofFrontBackDeviceIdBox.Enabled = !busy;
+        tofLeftDeviceIdBox.Enabled = !busy;
+        countsPerTurn.Enabled =
+            !busy && IsRotatingArmSlot(selectedSlot);
+        clawMotionState.Enabled = !busy;
+        distanceMm.Enabled = !busy &&
+                             !IsGripperSlot(selectedSlot);
+        conveyorSpeedMetersPerSecond.Enabled =
+            !busy && IsConveyorSlot(selectedSlot);
+        conveyorAccelerationMetersPerSecond2.Enabled =
+            !busy && IsConveyorSlot(selectedSlot);
+        stopAllButton.Enabled = connected;
+        if (!connected)
+        {
+            connectionState.Text = "未连接";
+            connectionState.ForeColor = Theme.Muted;
+        }
+        else if (!connectionState.Text.StartsWith("已连接", StringComparison.Ordinal))
+        {
+            connectionState.ForeColor = Theme.Positive;
+        }
+    }
+
+    private async void OnFormClosing(object? sender, FormClosingEventArgs e)
+    {
+        if (allowClose)
+        {
+            return;
+        }
+
+        e.Cancel = true;
+        allowClose = true;
+        SaveParameters();
+        operationCancellation?.Cancel();
+        StopTofPolling();
+        try
+        {
+            await TryReleaseAllAsync(log: false);
+            await transport.DisconnectAsync();
+            transport.FrameReceived -= OnFrameReceived;
+            transport.LineReceived -= OnLineReceived;
+            transport.Faulted -= OnTransportFaulted;
+        }
+        finally
+        {
+            Close();
+        }
+    }
+
+    private sealed record MoveResult(
+        bool SelfMoved,
+        bool TargetReached,
+        bool OtherMoved,
+        IReadOnlyList<int> MovedDeviceIds);
+
+    private sealed class StoredWorkbenchSettings
+    {
+        public string Distance { get; init; } = "10";
+        public string Speed { get; init; } = "0.02";
+        public string Acceleration { get; init; } = "0.05";
+        public string ConveyorSpeed { get; init; } = "0.2";
+        public string ConveyorAcceleration { get; init; } = "0.5";
+        public int SpeedUnitVersion { get; init; }
+        public string WheelDiameter { get; init; } = "75.5";
+        public string CountsPerTurn { get; init; } = "2372";
+        public string GripperState { get; init; } = "收回";
+        public int RotatingArmAngleUnitVersion { get; init; }
+        public int TorqueLevel { get; init; } = 1;
+        public int MotorNumber { get; init; } = 1;
+        public bool DirectionBit { get; init; } = true;
+        public Dictionary<int, double> CountsPerMillimeterByDevice { get; init; } = new();
+        public int ActuatorMappingVersion { get; init; }
+        public int MotionMode { get; init; }
+        public string TofRoiStart { get; init; } = "0x11";
+        public string TofRoiEnd { get; init; } = "0x22";
+        public string TofLightThreshold { get; init; } = "0xFF";
+        public string TofRotation { get; init; } = "0x00";
+        public string TofMode { get; init; } = "0x05";
+        public string TofFrontBackDeviceIdText { get; init; } = "25";
+        public string TofLeftDeviceIdText { get; init; } = "26";
+    }
+
+    private sealed record BindResult(
+        bool Seen,
+        int? Position,
+        bool Acknowledged);
+
+    private sealed class ByteArrayComparer : IEqualityComparer<byte[]>
+    {
+        public static ByteArrayComparer Instance { get; } = new();
+
+        public bool Equals(byte[]? left, byte[]? right)
+        {
+            return left is not null &&
+                   right is not null &&
+                   left.AsSpan().SequenceEqual(right);
+        }
+
+        public int GetHashCode(byte[] value)
+        {
+            var hash = new HashCode();
+            hash.AddBytes(value);
+            return hash.ToHashCode();
+        }
+    }
+}

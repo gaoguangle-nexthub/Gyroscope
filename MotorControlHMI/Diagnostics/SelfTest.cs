@@ -86,6 +86,15 @@ internal static class SelfTest
             Convert.ToHexString(secondTorqueFrame.Data) == "B4CFCFFF005F8202",
             "第二台电机马达号编码",
             failures);
+        var oppositeDirectionFrame = MotorProtocol.BuildTorqueConfiguration(
+            2,
+            15,
+            2,
+            directionBit: false);
+        Expect(
+            Convert.ToHexString(oppositeDirectionFrame.Data) == "B4CFCFFF005F0202",
+            "电机方向位编码",
+            failures);
 
         var torqueFeedbackFrame = new CanFrame(
             DateTimeOffset.Now,
@@ -170,6 +179,117 @@ internal static class SelfTest
         Expect(
             Math.Abs(normalized - 359.9) < 0.0001,
             "角度归一化",
+            failures);
+
+        var rotatingArmCounts = RotatingArmKinematics.OutputAngleToCounts(90);
+        Expect(
+            rotatingArmCounts == 61850 &&
+            Math.Abs(
+                RotatingArmKinematics.OutputAngleToMotorAngle(90) -
+                3150.0) < 0.001 &&
+            Math.Abs(
+                RotatingArmKinematics.MotorAngleToOutputAngle(3150) -
+                90.0) < 0.001 &&
+            Math.Abs(
+                RotatingArmKinematics.CountsToOutputAngle(
+                    rotatingArmCounts) -
+                90.0) < 0.001,
+            "旋转机械臂按 35:1 输出端角度换算",
+            failures);
+
+        var conveyorTargetCounts = ConveyorMotion.RelativeTargetCounts(
+            1,
+            100.0,
+            6.271844660194175);
+        var reverseConveyorTargetCounts =
+            ConveyorMotion.RelativeTargetCounts(
+                -1,
+                100.0,
+                6.271844660194175);
+        var conveyorCorrectionCounts =
+            ConveyorMotion.RelativeTargetCounts(
+                1,
+                2.2,
+                6.319739114896659);
+        Expect(
+            conveyorTargetCounts == 627 &&
+            reverseConveyorTargetCounts == -627 &&
+            conveyorCorrectionCounts == 14 &&
+            Math.Abs(
+                ConveyorMotion.TofStopLeadMillimeters(20.0, 50.0) -
+                10.0) < 0.001,
+            "传送带按标定比例生成精确相对目标与 TOF 停止提前量",
+            failures);
+
+        var tofConfiguration = Tof8Protocol.BuildConfiguration(
+            0x25,
+            roiStart: 0x11,
+            roiEnd: 0x22,
+            rotation: 0,
+            lightThreshold: 0xFF,
+            mode: 0x05);
+        Expect(
+            tofConfiguration.Id == 0x0316 &&
+            Convert.ToHexString(tofConfiguration.Data) == "112200FF00050025",
+            "TOF8 配置帧",
+            failures);
+
+        var tofSwitch = Tof8Protocol.BuildContinuousSwitch(0x25, true);
+        Expect(
+            tofSwitch.Id == 0x0408 &&
+            Convert.ToHexString(tofSwitch.Data) == "250A011122000000",
+            "TOF8 连续测距开关",
+            failures);
+
+        var tofMeasurementFrame = new CanFrame(
+            DateTimeOffset.Now,
+            0x0409,
+            false,
+            [0x25, 0x0C, 0xD2, 0x04, 0x01, 0, 0, 0]);
+        Expect(
+            Tof8Protocol.TryDecodeMeasurement(
+                tofMeasurementFrame,
+                DateTimeOffset.Now,
+                out var tofMeasurement) &&
+            tofMeasurement.DeviceId == 0x25 &&
+            tofMeasurement.RawDistance == 1234 &&
+            Math.Abs(tofMeasurement.DistanceMillimeters - 123.4) < 0.001 &&
+            tofMeasurement.NewData &&
+            tofMeasurement.Valid,
+            "TOF8 连续测距响应",
+            failures);
+
+        var tofAutoReport = new CanFrame(
+            DateTimeOffset.Now,
+            0x0793,
+            false,
+            [0x25, 0x00, 0x7B, 0x00, 28, 0, 0, 0]);
+        Expect(
+            Tof8Protocol.TryDecodeMeasurement(
+                tofAutoReport,
+                DateTimeOffset.Now,
+                out var autoMeasurement) &&
+            autoMeasurement.Kind == Tof8ReportKind.AutomaticDistance &&
+            autoMeasurement.RawDistance == 123 &&
+            Math.Abs(autoMeasurement.DistanceMillimeters - 12.3) < 0.001,
+            "TOF8 自动上报距离",
+            failures);
+
+        Expect(
+            !Tof8Protocol.IsValidRawDistance(0) &&
+            !Tof8Protocol.IsValidRawDistance(10) &&
+            !Tof8Protocol.IsValidRawDistance(8888) &&
+            !Tof8Protocol.IsValidRawDistance(9999) &&
+            Tof8Protocol.IsValidRawDistance(1234),
+            "TOF8 无效距离判定",
+            failures);
+
+        Expect(
+            Tof8Protocol.TryParseDeviceId("26", out var decimalTofId) &&
+            decimalTofId == 0x1A &&
+            Tof8Protocol.TryParseDeviceId("0x26", out var hexTofId) &&
+            hexTofId == 0x26,
+            "TOF8 设备号十进制与十六进制解析",
             failures);
 
         Expect(

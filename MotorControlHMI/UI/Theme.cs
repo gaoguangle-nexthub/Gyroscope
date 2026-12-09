@@ -5,19 +5,19 @@ namespace MotorControlHMI.UI;
 
 internal static class Theme
 {
-    public static readonly Color Ground = Color.FromArgb(9, 15, 23);
-    public static readonly Color Surface = Color.FromArgb(17, 27, 39);
-    public static readonly Color SurfaceRaised = Color.FromArgb(23, 36, 51);
-    public static readonly Color Border = Color.FromArgb(38, 56, 74);
-    public static readonly Color Grid = Color.FromArgb(28, 44, 61);
-    public static readonly Color Text = Color.FromArgb(232, 242, 249);
-    public static readonly Color Muted = Color.FromArgb(143, 163, 184);
-    public static readonly Color Faint = Color.FromArgb(93, 114, 135);
-    public static readonly Color Accent = Color.FromArgb(34, 211, 216);
-    public static readonly Color AccentDark = Color.FromArgb(13, 105, 112);
-    public static readonly Color Positive = Color.FromArgb(74, 222, 128);
-    public static readonly Color Warning = Color.FromArgb(251, 191, 36);
-    public static readonly Color Danger = Color.FromArgb(248, 113, 113);
+    public static readonly Color Ground = Color.FromArgb(23, 23, 25);
+    public static readonly Color Surface = Color.FromArgb(19, 18, 23);
+    public static readonly Color SurfaceRaised = Color.FromArgb(33, 32, 35);
+    public static readonly Color Border = Color.FromArgb(44, 43, 48);
+    public static readonly Color Grid = Color.FromArgb(35, 34, 39);
+    public static readonly Color Text = Color.FromArgb(255, 255, 255);
+    public static readonly Color Muted = Color.FromArgb(160, 161, 168);
+    public static readonly Color Faint = Color.FromArgb(176, 177, 184);
+    public static readonly Color Accent = Color.FromArgb(74, 138, 214);
+    public static readonly Color AccentDark = Color.FromArgb(53, 113, 176);
+    public static readonly Color Positive = Color.FromArgb(95, 195, 156);
+    public static readonly Color Warning = Color.FromArgb(217, 164, 65);
+    public static readonly Color Danger = Color.FromArgb(229, 86, 111);
 
     public static Font Ui(float size, FontStyle style = FontStyle.Regular)
     {
@@ -43,7 +43,7 @@ internal static class Theme
         Color? color = null,
         FontStyle style = FontStyle.Regular)
     {
-        return new Label
+        return new BufferedLabel
         {
             Text = text,
             AutoSize = false,
@@ -104,6 +104,21 @@ internal static class Theme
             Margin = new Padding(0, 4, 8, 4),
             TextAlign = HorizontalAlignment.Center
         };
+    }
+}
+
+internal sealed class BufferedLabel : Label
+{
+    public BufferedLabel()
+    {
+        DoubleBuffered = true;
+        SetStyle(
+            ControlStyles.UserPaint |
+            ControlStyles.AllPaintingInWmPaint |
+            ControlStyles.OptimizedDoubleBuffer |
+            ControlStyles.ResizeRedraw |
+            ControlStyles.SupportsTransparentBackColor,
+            true);
     }
 }
 

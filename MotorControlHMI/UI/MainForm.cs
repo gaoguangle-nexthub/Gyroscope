@@ -23,6 +23,7 @@ internal sealed class MainForm : Form
     private readonly ComboBox bitrateCombo = Theme.ComboBox();
     private readonly FlatButton refreshButton = new("刷新");
     private readonly FlatButton connectButton = new("连接 CAN", primary: true);
+    private readonly FlatButton multiMotorButton = new("飞箱调试台");
     private readonly Label connectionState = Theme.Label("未连接", 9F, Theme.Muted, FontStyle.Bold);
 
     private readonly TextBox deviceIdBox = Theme.TextBox();
@@ -105,6 +106,7 @@ internal sealed class MainForm : Form
         StartPosition = FormStartPosition.CenterScreen;
         MinimumSize = new Size(1180, 760);
         Size = new Size(1460, 900);
+        WindowState = FormWindowState.Maximized;
         BackColor = Theme.Ground;
         ForeColor = Theme.Text;
         Font = Theme.Ui(9F);
@@ -206,8 +208,8 @@ internal sealed class MainForm : Form
         quickConnect.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 126F));
         quickConnect.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 70F));
         quickConnect.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-        quickConnect.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 118F));
-        quickConnect.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 0F));
+        quickConnect.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 110F));
+        quickConnect.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 126F));
 
         portCombo.Width = 120;
         portCombo.Height = 34;
@@ -225,12 +227,42 @@ internal sealed class MainForm : Form
         quickConnect.Controls.Add(refreshButton, 2, 0);
         quickConnect.Controls.Add(new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty }, 3, 0);
         quickConnect.Controls.Add(connectButton, 4, 0);
+        quickConnect.Controls.Add(multiMotorButton, 5, 0);
         header.Controls.Add(identity, 0, 0);
         header.Controls.Add(quickConnect, 1, 0);
 
         refreshButton.Click += (_, _) => RefreshPorts();
         connectButton.Click += async (_, _) => await ToggleConnectionAsync();
+        multiMotorButton.Click += (_, _) => OpenMultiMotorWorkbench();
         return header;
+    }
+
+    private void OpenMultiMotorWorkbench()
+    {
+        if (demoMode)
+        {
+            MessageBox.Show(
+                this,
+                "飞箱调试台只连接真实 CANable2，不支持演示传输。",
+                "飞箱调试台",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+            return;
+        }
+
+        if (controller.IsConnected)
+        {
+            MessageBox.Show(
+                this,
+                "请先断开当前单电机页面的 CAN 连接，再打开飞箱调试台。",
+                "串口正在使用",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return;
+        }
+
+        using var workbench = new MultiMotorWorkbenchForm();
+        workbench.ShowDialog(this);
     }
 
     private Control BuildBody()

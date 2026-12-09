@@ -3,16 +3,16 @@
 #define MCU_RUNTIME_CONFIG_H
 
 #define MCU_CFG_VERSION                   2U
-#define MCU_CFG_BUILD_ID                 0x681D8B89U
-#define MCU_CFG_HASH "681d8b89a4bab2d0"
-#define MCU_CFG_ROUTE_MODE               0U
+#define MCU_CFG_BUILD_ID                 0xD1AD0B91U
+#define MCU_CFG_HASH "d1ad0b91ce5b0e81"
+#define MCU_CFG_ROUTE_MODE               1U
 #define MCU_CFG_LINEAR_SPEED_MPS         2.0f
 #define MCU_CFG_LINEAR_ACCEL_MPS2        1.2f
 #define MCU_CFG_LINEAR_SPEED_TENTHS      20000U
 #define MCU_CFG_LINEAR_ACCEL_TENTHS      12000U
 #define MCU_CFG_TURN_SPEED_DPS           80.0f
 #define MCU_CFG_TURN_ACCEL_DPS2          200.0f
-#define MCU_CFG_LEG_DISTANCE_M           5.0f
+#define MCU_CFG_LEG_DISTANCE_M           2.0f
 #define MCU_CFG_ROUND_TRIPS              5U
 #define MCU_CFG_TRACK_WIDTH_MM           385.0f
 #define MCU_CFG_DISTANCE_SCALE           1.0f

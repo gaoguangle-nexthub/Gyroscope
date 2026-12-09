@@ -64,7 +64,7 @@
 #define MOTOR_HEADING_INTEGRAL_BAND_DEG   1.0f
 
 #define MOTOR_AREA_WINDOW_METERS          1.0f
-#define MOTOR_AREA_KP                     0.60f
+#define MOTOR_AREA_KP                     0.40f
 #define MOTOR_AREA_KI                     0.02f
 #define MOTOR_AREA_KD                     0.30f
 #define MOTOR_AREA_DEADBAND               0.005f
@@ -74,22 +74,17 @@
 #define MOTOR_AREA_SLEW_DPS               0.30f
 #define MOTOR_AREA_MIN_REMAINING_M        0.15f
 
-#define MOTOR_SQUARE_HEADING_LOW_SPEED_KP     0.138f
-#define MOTOR_SQUARE_HEADING_HIGH_SPEED_KP    0.124f
-#define MOTOR_SQUARE_HEADING_KI               0.017f
-#define MOTOR_SQUARE_HEADING_KD               0.0105f
-#define MOTOR_SQUARE_HEADING_INTEGRAL_LIMIT   2.0f
-#define MOTOR_SQUARE_AREA_KP                  5.7f
-#define MOTOR_SQUARE_AREA_KI                  0.76f
-#define MOTOR_SQUARE_AREA_KD                  2.85f
+#define MOTOR_SQUARE_AREA_KP                  0.20f
+#define MOTOR_SQUARE_AREA_KI                  0.02f
+#define MOTOR_SQUARE_AREA_KD                  0.10f
 #define MOTOR_SQUARE_AREA_DEADBAND            0.005f
-#define MOTOR_SQUARE_AREA_INTEGRAL_LIMIT      0.08f
-#define MOTOR_SQUARE_AREA_NORMAL_LIMIT_DEG    2.5f
-#define MOTOR_SQUARE_AREA_CLOSURE_LIMIT_DEG   3.0f
-#define MOTOR_SQUARE_AREA_SLEW_DPS            3.0f
+#define MOTOR_SQUARE_AREA_INTEGRAL_LIMIT      0.01f
+#define MOTOR_SQUARE_AREA_NORMAL_LIMIT_DEG    0.40f
+#define MOTOR_SQUARE_AREA_CLOSURE_LIMIT_DEG   0.50f
+#define MOTOR_SQUARE_AREA_SLEW_DPS            0.30f
 #define MOTOR_SQUARE_AREA_CUMULATIVE_LIMIT    1.0f
-#define MOTOR_SQUARE_WORLD_RIGHT_MM_PER_LAP   2.5f
-#define MOTOR_SQUARE_WORLD_DOWN_MM_PER_LAP    2.0f
+#define MOTOR_SQUARE_WORLD_RIGHT_MM_PER_LAP   5.0f
+#define MOTOR_SQUARE_WORLD_DOWN_MM_PER_LAP    4.0f
 
 #define MOTOR_STATIONARY_RATE_DPS         0.8f
 #define MOTOR_HEADING_SETTLE_SAMPLES      2U
@@ -235,13 +230,13 @@ static HeadingAreaState_t s_back_and_forth_area;
 
 static const StraightTuning_t s_square_straight_tuning =
 {
-  .low_speed_kp = MOTOR_SQUARE_HEADING_LOW_SPEED_KP,
-  .high_speed_kp = MOTOR_SQUARE_HEADING_HIGH_SPEED_KP,
-  .integral_gain = MOTOR_SQUARE_HEADING_KI,
-  .rate_gain = MOTOR_SQUARE_HEADING_KD,
-  .integral_limit = MOTOR_SQUARE_HEADING_INTEGRAL_LIMIT,
-  .integral_band_deg = 360.0f,
-  .reset_integral_on_sign_change = false
+  .low_speed_kp = MOTOR_HEADING_LOW_SPEED_KP,
+  .high_speed_kp = MOTOR_HEADING_HIGH_SPEED_KP,
+  .integral_gain = MOTOR_HEADING_KI,
+  .rate_gain = MOTOR_HEADING_KD,
+  .integral_limit = MOTOR_HEADING_INTEGRAL_LIMIT,
+  .integral_band_deg = MOTOR_HEADING_INTEGRAL_BAND_DEG,
+  .reset_integral_on_sign_change = true
 };
 
 static const HeadingAreaTuning_t s_square_area_tuning =
@@ -257,7 +252,7 @@ static const HeadingAreaTuning_t s_square_area_tuning =
   .cumulative_area_limit = MOTOR_SQUARE_AREA_CUMULATIVE_LIMIT,
   .use_remaining_distance_closure = true,
   .reset_integral_on_area_crossing = false,
-  .lock_segment_offset = false
+  .lock_segment_offset = true
 };
 
 static HeadingAreaState_t s_square_north_south_area;
@@ -2269,6 +2264,29 @@ static bool run_back_and_forth(void)
 
 #else
 
+static bool run_turn_to_absolute_heading(float target_heading,
+                                         float tolerance_deg)
+{
+  float heading;
+  float rate;
+
+  if (!read_heading(&heading, &rate) ||
+      !update_rate_health(rate))
+  {
+    return abort_motion(MOTOR_CONTROL_ERROR_GYRO_INVALID);
+  }
+
+  /*
+   * The main position-mode rotation starts from the measured heading, not
+   * from an assumed exact 90-degree predecessor. The gyro trim still uses
+   * the same absolute target, so a parking residual cannot be carried into
+   * the following edge.
+   */
+  return run_turn(normalize_heading(target_heading - heading),
+                  target_heading,
+                  tolerance_deg);
+}
+
 static float square_world_axis_heading_bias(float lateral_offset_mm_per_lap,
                                             float side_m)
 {
@@ -2334,6 +2352,8 @@ static bool run_square(void)
   {
     for (edge = 1U; edge <= 4U; ++edge)
     {
+      reference_heading = normalize_heading(
+          lane_heading - (90.0f * (float)(edge - 1U)));
       bool uses_north_south = (edge == 1U) || (edge == 3U);
       HeadingAreaState_t *area = uses_north_south
           ? &s_square_north_south_area
@@ -2373,18 +2393,20 @@ static bool run_square(void)
       {
         east_west_travel_m += side_m;
       }
-      reference_heading =
-          normalize_heading(reference_heading - 90.0f);
-      g_motor_control_debug.reference_heading_deg = reference_heading;
-      g_motor_control_debug.phase = MOTOR_CONTROL_PHASE_SQUARE_TURN;
-      if (!run_turn(
-              -90.0f,
-              reference_heading,
-              ((lap == MCU_CFG_ROUND_TRIPS) && (edge == 4U))
-                  ? MOTOR_CONTROL_HEADING_TOLERANCE_DEG
-                  : MOTOR_CONTROL_HANDOFF_TOLERANCE_DEG))
       {
-        return false;
+        float turn_target_heading = normalize_heading(
+            lane_heading - (90.0f * (float)edge));
+        reference_heading = turn_target_heading;
+        g_motor_control_debug.reference_heading_deg =
+            turn_target_heading;
+        g_motor_control_debug.phase =
+            MOTOR_CONTROL_PHASE_SQUARE_TURN;
+        if (!run_turn_to_absolute_heading(
+                turn_target_heading,
+                MOTOR_CONTROL_HEADING_TOLERANCE_DEG))
+        {
+          return false;
+        }
       }
     }
   }

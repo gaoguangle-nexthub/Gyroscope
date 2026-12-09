@@ -97,13 +97,60 @@ internal static class Program
             return;
         }
 
+        if (args.Any(
+                argument => string.Equals(
+                    argument,
+                    "--multi-motor",
+                    StringComparison.OrdinalIgnoreCase)) ||
+            args.Any(
+                argument => string.Equals(
+                    argument,
+                    "--flybox",
+                    StringComparison.OrdinalIgnoreCase)))
+        {
+            RunFlyBoxWorkbench();
+            return;
+        }
+
         ApplicationConfiguration.Initialize();
         var demo = args.Any(
             argument => string.Equals(
                 argument,
                 "--demo",
                 StringComparison.OrdinalIgnoreCase));
-        Application.Run(new MainForm(demo));
+        var singleMotorConsole = args.Any(
+            argument => string.Equals(
+                argument,
+                "--single-motor",
+                StringComparison.OrdinalIgnoreCase));
+        if (demo || singleMotorConsole)
+        {
+            Application.Run(new MainForm(demo));
+            return;
+        }
+
+        RunFlyBoxWorkbench();
+    }
+
+    private static void RunFlyBoxWorkbench()
+    {
+        ApplicationConfiguration.Initialize();
+        try
+        {
+            Application.Run(new MultiMotorWorkbenchForm());
+        }
+        catch (Exception exception)
+        {
+            var reportPath = Path.Combine(
+                AppContext.BaseDirectory,
+                "flybox-startup-error.txt");
+            File.WriteAllText(reportPath, exception.ToString());
+            MessageBox.Show(
+                exception.GetBaseException().Message,
+                "飞箱调试台启动失败",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error);
+        }
     }
 
     private static void RunHardwareProbe(string[] args)
@@ -304,6 +351,10 @@ internal static class Program
                     wheelHundredthsMm,
                     speed,
                     acceleration,
+                    home: args.Any(argument => string.Equals(
+                        argument,
+                        "--home",
+                        StringComparison.OrdinalIgnoreCase)),
                     CancellationToken.None)
                 .GetAwaiter()
                 .GetResult();

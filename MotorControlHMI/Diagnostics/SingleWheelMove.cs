@@ -15,6 +15,7 @@ internal static class SingleWheelMove
         ushort wheelHundredthsMm,
         uint speedTenthsMmPerSecond,
         uint accelerationTenthsMmPerSecond2,
+        bool home,
         CancellationToken cancellationToken)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(deviceId, 1);
@@ -25,7 +26,8 @@ internal static class SingleWheelMove
                 nameof(wheelHundredthsMm),
                 "驱动轮径必须大于零。");
         }
-        if (!double.IsFinite(distanceMeters) || distanceMeters == 0)
+        if (!home &&
+            (!double.IsFinite(distanceMeters) || distanceMeters == 0))
         {
             throw new ArgumentOutOfRangeException(
                 nameof(distanceMeters),
@@ -159,18 +161,26 @@ internal static class SingleWheelMove
                 .ConfigureAwait(false);
             await Task.Delay(100, cancellationToken).ConfigureAwait(false);
 
-            var target = MotorProtocol.MetersToTenthsMillimeters(distanceMeters);
+            var target = home
+                ? 0
+                : MotorProtocol.MetersToTenthsMillimeters(distanceMeters);
+            var targetType = home
+                ? MotorProtocol.HomeTarget
+                : MotorProtocol.RelativeTarget;
             var start = FrameCount();
             try
             {
                 AddLine(
-                    $"设备号 {deviceId} 开始相对运动 {distanceMeters:0.###} m，" +
-                    $"协议目标 {target}，速度 {speedTenthsMmPerSecond}，" +
+                    home
+                        ? $"设备号 {deviceId} 开始执行归零目标"
+                        : $"设备号 {deviceId} 开始相对运动 " +
+                          $"{distanceMeters:0.###} m，协议目标 {target}，" +
+                          $"速度 {speedTenthsMmPerSecond}，" +
                     $"加速度 {accelerationTenthsMmPerSecond2}");
                 await SendAsync(MotorProtocol.BuildTargetPosition(
                         target,
                         deviceId,
-                        MotorProtocol.RelativeTarget,
+                        targetType,
                         ByteOrderMode.LittleEndian))
                     .ConfigureAwait(false);
 
@@ -189,7 +199,9 @@ internal static class SingleWheelMove
                             AddLine($"设备号 {deviceId} 位置 {value}，位移 {moved}");
                         }
 
-                        if (Math.Abs(moved) >= Math.Abs(target) - 50)
+                        if (home
+                                ? Math.Abs(value) <= 50
+                                : Math.Abs(moved) >= Math.Abs(target) - 50)
                         {
                             break;
                         }
@@ -229,7 +241,10 @@ internal static class SingleWheelMove
             var otherDelta = otherAfter - otherBefore;
             var passed =
                 after is int afterValue &&
-                Math.Abs(afterValue - before.Value) >= Math.Abs(target) - 50 &&
+                (home
+                    ? Math.Abs(afterValue) <= 50
+                    : Math.Abs(afterValue - before.Value) >=
+                      Math.Abs(target) - 50) &&
                 otherDelta is int otherValue &&
                 Math.Abs(otherValue) <= 10;
 

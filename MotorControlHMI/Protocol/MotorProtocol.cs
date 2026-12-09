@@ -165,7 +165,8 @@ internal static class MotorProtocol
     public static CanFrame BuildTorqueConfiguration(
         int deviceId,
         int torqueLevel,
-        int motorNumber = 1)
+        int motorNumber = 1,
+        bool directionBit = true)
     {
         ValidateDeviceId(deviceId);
         if (torqueLevel is < MotorTorqueLimits.MinimumLevel or
@@ -194,7 +195,7 @@ internal static class MotorProtocol
                 currentByte,
                 0x00,
                 0x5F,
-                checked((byte)(0x80 | motorNumber)),
+                checked((byte)((directionBit ? 0x80 : 0x00) | motorNumber)),
                 checked((byte)deviceId)
             ]);
     }
