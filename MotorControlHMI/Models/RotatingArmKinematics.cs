@@ -5,6 +5,10 @@ internal static class RotatingArmKinematics
     public const double WheelDiameterMillimeters = 225.0;
     public const double ProtocolCountsPerMillimeter = 10.0;
     public const double GearRatio = 35.0;
+    // Measured after device initialization at the negative mechanical limit.
+    public const double InitialLimitToForwardPickupAngleDegrees = 115.0;
+    public const double InitialLimitToReversePickupAngleDegrees =
+        InitialLimitToForwardPickupAngleDegrees + 180.0;
 
     public static double MotorCountsPerTurn =>
         Math.PI *
