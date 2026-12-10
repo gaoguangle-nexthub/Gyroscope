@@ -5,8 +5,8 @@ internal static class ActuatorRoleBindings
     public const int RightConveyorRole = 1;
     public const int MovingArmRole = 2;
     public const int LeftConveyorRole = 3;
-    public const int GripperRole = 4;
-    public const int RotatingArmRole = 5;
+    public const int RotatingArmRole = 4;
+    public const int GripperRole = 5;
     public const int RoleCount = 5;
 
     public static readonly string[] RoleNames =
@@ -14,8 +14,8 @@ internal static class ActuatorRoleBindings
         "右传送带",
         "移动机械臂",
         "左传送带",
-        "钩爪",
-        "旋转机械臂"
+        "旋转机械臂",
+        "钩爪"
     ];
 
     public static Dictionary<int, string> CreateDefaultSerialNumbers()
@@ -25,8 +25,8 @@ internal static class ActuatorRoleBindings
             [RightConveyorRole] = "17050407F5AE00",
             [MovingArmRole] = "18031C07E3FD00",
             [LeftConveyorRole] = "17050A0752B800",
-            [GripperRole] = "17061D07EEF900",
-            [RotatingArmRole] = "17061E0791FC00"
+            [RotatingArmRole] = "17061E0791FC00",
+            [GripperRole] = "17061D07EEF900"
         };
     }
 

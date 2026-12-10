@@ -78,11 +78,11 @@ internal sealed class MultiMotorWorkbenchForm : Form
         "传送带",
         "移动机械臂",
         "传送带",
-        "钩爪",
-        "旋转机械臂"
+        "旋转机械臂",
+        "钩爪"
     ];
     private static readonly int[] MotorCardDisplayOrder =
-        [2, 5, 4, 1];
+        [2, 4, 5, 1];
 
     private readonly SlcanTransport transport = new();
     private readonly CancellationTokenSource lifetimeCancellation = new();

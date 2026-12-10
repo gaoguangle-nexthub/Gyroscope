@@ -1,0 +1,38 @@
+{
+  "Distance": "-50",
+  "Speed": "2",
+  "Acceleration": "2",
+  "ConveyorSpeed": "0.2",
+  "ConveyorAcceleration": "0.5",
+  "SpeedUnitVersion": 1,
+  "WheelDiameter": "20",
+  "CountsPerTurn": "2372",
+  "GripperState": "\u6536\u56DE",
+  "RotatingArmAngleUnitVersion": 1,
+  "TorqueLevel": 15,
+  "DirectionBit": true,
+  "CountsPerMillimeterByDevice": {
+    "1": 8.955550317594996,
+    "2": 31.45,
+    "3": 18.396250561897997,
+    "5": 100,
+    "4": 100
+  },
+  "MovingArmPickupEncoderPosition": -15374,
+  "SerialNumberByActuatorRole": {
+    "1": "17050407F5AE00",
+    "2": "18031C07E3FD00",
+    "3": "17050A0752B800",
+    "4": "17061E0791FC00",
+    "5": "17061D07EEF900"
+  },
+  "ActuatorMappingVersion": 4,
+  "MotionMode": 0,
+  "TofRoiStart": "0x11",
+  "TofRoiEnd": "0x22",
+  "TofLightThreshold": "0xFF",
+  "TofRotation": "0x00",
+  "TofMode": "0x05",
+  "TofFrontBackDeviceIdText": "25",
+  "TofLeftDeviceIdText": "26"
+}
