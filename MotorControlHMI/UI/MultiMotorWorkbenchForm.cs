@@ -13,6 +13,9 @@ internal sealed class MultiMotorWorkbenchForm : Form
 {
     private const int PositionTolerance = 10;
     private const int QuickTaskMovingArmPositionTolerance = 30;
+    private const int AxisEnableReconnectAttempts = 5;
+    private const int AxisEnablePositionQueryAttempts = 3;
+    private const int AxisConfigurationRecoveryAttempts = 3;
     private const double ConveyorDistanceToleranceMm = 1.0;
     private const double ConveyorFastApproachReserveMm = 20.0;
     private const uint ConveyorSlowSpeedProtocol = 200;
@@ -33,21 +36,42 @@ internal sealed class MultiMotorWorkbenchForm : Form
         ActuatorRoleBindings.RotatingArmRole;
     private const int TofFrontBackDeviceId = 25;
     private const int TofLeftDeviceId = 26;
-    // 快捷任务钩爪伸出/收回目标行程为 80 mm。
-    private const double GripperTravelCm = 8.0;
+    // 快捷任务钩爪伸出/收回目标行程为 85 mm。
+    private const double GripperTravelCm = 8.5;
     private const double GripperPartialRetractTravelCm =
         GripperMotion.PartialRetractTravelMillimeters / 10.0;
-    private const double PickupFrontDistanceMm = 85.0;
+    private const double PickupFrontDistanceMm = 100.0;
     private const double PickupLeftStopDistanceMm = 35.0;
+    private const double ReversePickupReturnDistanceMm = 520.0;
     private const double DeliveryLeftTargetDistanceMm = 200.0;
     private const double DeliveryTofStopMarginMm = 60.0;
     private const uint DeliveryConveyorSpeedProtocol = 1000;
-    private const double DeliveryRotatingArmEndAngleDegrees = 0.0;
+    private const double DeliveryRotatingArmRelativeAngleDegrees = 90.0;
+    private const double QuickTaskGripperPreExtendCm = 4.0;
     private const double DeviceInitializationMovingArmDistanceCm = -100.0;
     private const double DeviceInitializationRotatingArmAngleDegrees = -370.0;
     private const double DeviceInitializationGripperDistanceCm = -100.0;
-    private static readonly TimeSpan DeviceInitializationStopDuration =
-        TimeSpan.FromMilliseconds(1500);
+    private const uint DeviceInitializationMovingArmSpeedProtocol = 5000;
+    private const uint DeviceInitializationMovingArmAccelerationProtocol = 3000;
+    private const uint DeviceInitializationRotatingArmSpeedProtocol = 600000;
+    private const uint DeviceInitializationRotatingArmAccelerationProtocol = 200000;
+    private const uint DeviceInitializationGripperSpeedProtocol = 240000;
+    private const uint DeviceInitializationGripperAccelerationProtocol = 100000;
+    private static readonly TimeSpan
+        DeviceInitializationPositionStableDuration =
+            TimeSpan.FromMilliseconds(200);
+    private static readonly TimeSpan DeviceInitializationTorqueLookback =
+        TimeSpan.FromMilliseconds(500);
+    private static readonly TimeSpan
+        DeviceInitializationNoTorqueFallbackDuration =
+            TimeSpan.FromMilliseconds(350);
+    private static readonly TimeSpan
+        DeviceInitializationMinimumDetectionDelay =
+            TimeSpan.FromMilliseconds(500);
+    private const int DeviceInitializationReleaseSettleMilliseconds = 250;
+    private const int AxisEnableSettleMilliseconds = 200;
+    private const short DeviceInitializationMovingArmTorqueThreshold = 4;
+    private const short DeviceInitializationOtherTorqueThreshold = 3;
     private const int SingleAxisTestDeviceId = 1;
     private const double SingleAxisTestDistanceMm = 100.0;
     private const int SingleAxisTestTargetTenths =
@@ -70,17 +94,42 @@ internal sealed class MultiMotorWorkbenchForm : Form
     private const uint QuickTaskGripperAccelerationMultiplier = 5;
     private const uint QuickTaskRotationSpeedMultiplier = 30;
     private const uint QuickTaskRotationAccelerationMultiplier = 10;
+    private const uint QuickTaskBaseSpeedProtocol = 20000;
+    private const uint QuickTaskBaseAccelerationProtocol = 20000;
+    private const uint QuickTaskConveyorSpeedProtocol = 2000;
+    private const uint QuickTaskConveyorAccelerationProtocol = 5000;
     private const uint ArmFollowConveyorSpeedMultiplier = 2;
     private const uint ArmFollowConveyorAccelerationMultiplier = 2;
     private const double ArmFollowConveyorMaximumTravelMm = 3000.0;
     private const int ArmFollowConveyorMaximumDurationMilliseconds =
         15000;
+    private const int ConveyorStopPositionTolerance = 3;
+    private const int ConveyorStopPollMilliseconds = 50;
+    private static readonly TimeSpan ConveyorStopStableDuration =
+        TimeSpan.FromMilliseconds(300);
+    private static readonly TimeSpan ConveyorStopConfirmationTimeout =
+        TimeSpan.FromMilliseconds(1500);
     private static readonly TimeSpan GripperPhysicalStopStableDuration =
         TimeSpan.FromMilliseconds(600);
     private const string GripperExtendedState = "伸出";
+    private const string GripperPreExtendedState = "伸出4cm";
     private const string GripperRetractedState = "收回";
     private const string GripperPartialRetractedState = "收回45°";
     private const string GripperFaultState = "位置异常";
+    private const string DefaultDistanceText = "10";
+    private const string DefaultSpeedText = "2";
+    private const string DefaultAccelerationText = "2";
+    private const string DefaultConveyorSpeedText = "0.2";
+    private const string DefaultConveyorAccelerationText = "0.5";
+    private const string DefaultWheelDiameterText = "20";
+    private const string DefaultCountsPerTurnText = "2372";
+    private const string DefaultTofRoiStartText = "0x11";
+    private const string DefaultTofRoiEndText = "0x22";
+    private const string DefaultTofLightThresholdText = "0xFF";
+    private const string DefaultTofRotationText = "0x00";
+    private const string DefaultTofModeText = "0x05";
+    private const string DefaultTofFrontBackDeviceIdText = "25";
+    private const string DefaultTofLeftDeviceIdText = "26";
     private static readonly string[] AxisRoleNames =
     [
         "传送带",
@@ -239,6 +288,8 @@ internal sealed class MultiMotorWorkbenchForm : Form
     private CancellationTokenSource? operationCancellation;
     private bool busy;
     private bool scanning;
+    private bool axisReconnectInProgress;
+    private bool axisRecoveryInProgress;
     private bool initialPositionPreset;
     private int? movingArmPickupEncoderPosition;
     private int? movingArmReversePickupEncoderPosition;
@@ -1132,10 +1183,13 @@ internal sealed class MultiMotorWorkbenchForm : Form
                 return;
             }
 
+            var storedDistance = NonBlankOrDefault(
+                settings.Distance,
+                DefaultDistanceText);
             distanceMm.Text = settings.RotatingArmAngleUnitVersion < 1 &&
                               settings.MotionMode == 1 &&
                               double.TryParse(
-                                  settings.Distance,
+                                  storedDistance,
                                   NumberStyles.Float,
                                   CultureInfo.InvariantCulture,
                                   out var legacyMotorAngle) &&
@@ -1143,23 +1197,18 @@ internal sealed class MultiMotorWorkbenchForm : Form
                 ? RotatingArmKinematics.MotorAngleToOutputAngle(
                         legacyMotorAngle)
                     .ToString("0.###", CultureInfo.InvariantCulture)
-                : settings.Distance;
-            speedMetersPerSecond.Text = settings.SpeedUnitVersion < 1
-                ? ConvertLegacyMillimetersToMeters(settings.Speed)
-                : settings.Speed;
-            accelerationMetersPerSecond2.Text = settings.SpeedUnitVersion < 1
-                ? ConvertLegacyMillimetersToMeters(settings.Acceleration)
-                : settings.Acceleration;
-            conveyorSpeedMetersPerSecond.Text = settings.SpeedUnitVersion < 1
-                ? ConvertLegacyMillimetersToMeters(settings.ConveyorSpeed)
-                : settings.ConveyorSpeed;
+                : storedDistance;
+            speedMetersPerSecond.Text = DefaultSpeedText;
+            accelerationMetersPerSecond2.Text = DefaultAccelerationText;
+            conveyorSpeedMetersPerSecond.Text = DefaultConveyorSpeedText;
             conveyorAccelerationMetersPerSecond2.Text =
-                settings.SpeedUnitVersion < 1
-                    ? ConvertLegacyMillimetersToMeters(
-                        settings.ConveyorAcceleration)
-                    : settings.ConveyorAcceleration;
-            wheelDiameterMm.Text = settings.WheelDiameter;
-            countsPerTurn.Text = settings.CountsPerTurn;
+                DefaultConveyorAccelerationText;
+            wheelDiameterMm.Text = NonBlankOrDefault(
+                settings.WheelDiameter,
+                DefaultWheelDiameterText);
+            countsPerTurn.Text = NonBlankOrDefault(
+                settings.CountsPerTurn,
+                DefaultCountsPerTurnText);
             gripperState = GripperRetractedState;
             movingArmPickupEncoderPosition =
                 settings.MovingArmPickupEncoderPosition;
@@ -1276,13 +1325,27 @@ internal sealed class MultiMotorWorkbenchForm : Form
                 AddLog("已建立默认 SN→机械角色绑定。");
             }
 
-            tofRoiStart.Text = settings.TofRoiStart;
-            tofRoiEnd.Text = settings.TofRoiEnd;
-            tofLightThreshold.Text = settings.TofLightThreshold;
-            tofRotation.Text = settings.TofRotation;
-            tofMode.Text = settings.TofMode;
-            tofFrontBackDeviceIdBox.Text = settings.TofFrontBackDeviceIdText;
-            tofLeftDeviceIdBox.Text = settings.TofLeftDeviceIdText;
+            tofRoiStart.Text = NonBlankOrDefault(
+                settings.TofRoiStart,
+                DefaultTofRoiStartText);
+            tofRoiEnd.Text = NonBlankOrDefault(
+                settings.TofRoiEnd,
+                DefaultTofRoiEndText);
+            tofLightThreshold.Text = NonBlankOrDefault(
+                settings.TofLightThreshold,
+                DefaultTofLightThresholdText);
+            tofRotation.Text = NonBlankOrDefault(
+                settings.TofRotation,
+                DefaultTofRotationText);
+            tofMode.Text = NonBlankOrDefault(
+                settings.TofMode,
+                DefaultTofModeText);
+            tofFrontBackDeviceIdBox.Text = NonBlankOrDefault(
+                settings.TofFrontBackDeviceIdText,
+                DefaultTofFrontBackDeviceIdText);
+            tofLeftDeviceIdBox.Text = NonBlankOrDefault(
+                settings.TofLeftDeviceIdText,
+                DefaultTofLeftDeviceIdText);
             if (Tof8Protocol.TryParseDeviceId(
                     tofFrontBackDeviceIdBox.Text,
                     out var storedFrontBackId))
@@ -1308,7 +1371,7 @@ internal sealed class MultiMotorWorkbenchForm : Form
                 AddLog(
                     "钩爪位置换算已修正为 " +
                     $"{GripperMotion.CountsPerMillimeter:0.####} " +
-                    "counts/mm，快捷任务 80 mm 对应 8000 个位置单位。");
+                    "counts/mm，快捷任务 85 mm 对应 8500 个位置单位。");
                 migratedCalibration = true;
             }
 
@@ -1343,15 +1406,28 @@ internal sealed class MultiMotorWorkbenchForm : Form
         {
             var settings = new StoredWorkbenchSettings
             {
-                Distance = distanceMm.Text,
-                Speed = speedMetersPerSecond.Text,
-                Acceleration = accelerationMetersPerSecond2.Text,
-                ConveyorSpeed = conveyorSpeedMetersPerSecond.Text,
-                ConveyorAcceleration =
+                Distance = NonBlankOrDefault(
+                    distanceMm.Text,
+                    DefaultDistanceText),
+                Speed = NonBlankOrDefault(
+                    speedMetersPerSecond.Text,
+                    DefaultSpeedText),
+                Acceleration = NonBlankOrDefault(
+                    accelerationMetersPerSecond2.Text,
+                    DefaultAccelerationText),
+                ConveyorSpeed = NonBlankOrDefault(
+                    conveyorSpeedMetersPerSecond.Text,
+                    DefaultConveyorSpeedText),
+                ConveyorAcceleration = NonBlankOrDefault(
                     conveyorAccelerationMetersPerSecond2.Text,
+                    DefaultConveyorAccelerationText),
                 SpeedUnitVersion = 1,
-                WheelDiameter = wheelDiameterMm.Text,
-                CountsPerTurn = countsPerTurn.Text,
+                WheelDiameter = NonBlankOrDefault(
+                    wheelDiameterMm.Text,
+                    DefaultWheelDiameterText),
+                CountsPerTurn = NonBlankOrDefault(
+                    countsPerTurn.Text,
+                    DefaultCountsPerTurnText),
                 GripperState = gripperState,
                 RotatingArmAngleUnitVersion = 1,
                 TorqueLevel = (int)torqueLevel.Value,
@@ -1366,13 +1442,27 @@ internal sealed class MultiMotorWorkbenchForm : Form
                     .ToDictionary(pair => pair.Key, pair => pair.Value),
                 ActuatorMappingVersion = ActuatorMappingVersion,
                 MotionMode = IsRotatingArmSlot(selectedSlot) ? 1 : 0,
-                TofRoiStart = tofRoiStart.Text,
-                TofRoiEnd = tofRoiEnd.Text,
-                TofLightThreshold = tofLightThreshold.Text,
-                TofRotation = tofRotation.Text,
-                TofMode = tofMode.Text,
-                TofFrontBackDeviceIdText = tofFrontBackDeviceIdBox.Text,
-                TofLeftDeviceIdText = tofLeftDeviceIdBox.Text
+                TofRoiStart = NonBlankOrDefault(
+                    tofRoiStart.Text,
+                    DefaultTofRoiStartText),
+                TofRoiEnd = NonBlankOrDefault(
+                    tofRoiEnd.Text,
+                    DefaultTofRoiEndText),
+                TofLightThreshold = NonBlankOrDefault(
+                    tofLightThreshold.Text,
+                    DefaultTofLightThresholdText),
+                TofRotation = NonBlankOrDefault(
+                    tofRotation.Text,
+                    DefaultTofRotationText),
+                TofMode = NonBlankOrDefault(
+                    tofMode.Text,
+                    DefaultTofModeText),
+                TofFrontBackDeviceIdText = NonBlankOrDefault(
+                    tofFrontBackDeviceIdBox.Text,
+                    DefaultTofFrontBackDeviceIdText),
+                TofLeftDeviceIdText = NonBlankOrDefault(
+                    tofLeftDeviceIdBox.Text,
+                    DefaultTofLeftDeviceIdText)
             };
             Directory.CreateDirectory(Path.GetDirectoryName(settingsPath)!);
             var temporaryPath = settingsPath + ".tmp";
@@ -2786,6 +2876,12 @@ internal sealed class MultiMotorWorkbenchForm : Form
 
     private async Task TakeGoodsAsync(QuickTaskDirection direction)
     {
+        await TakeGoodsStagedAsync(direction);
+    }
+
+    private async Task TakeGoodsGitVersionAsync(
+        QuickTaskDirection direction)
+    {
         var taskName = GetQuickTaskName("取货", direction);
         var armDirectionText = direction == QuickTaskDirection.Reverse
             ? "向后"
@@ -2900,7 +2996,7 @@ internal sealed class MultiMotorWorkbenchForm : Form
         if (MessageBox.Show(
                 this,
                 "将按以下顺序自动执行：\n" +
-                $"1. {pickupArmStep}\n" +
+                $"{pickupArmStep}\n" +
                 "2. 钩爪伸出\n" +
                 "3. 移动机械臂绝对回零，不撞后方挡板\n" +
                 "4. 钩爪收回\n" +
@@ -2945,15 +3041,11 @@ internal sealed class MultiMotorWorkbenchForm : Form
         var completed = false;
         try
         {
-            workState.Text = $"{taskName}：检查前方 TOF…";
-            var initialFront = await RequestFreshTofMeasurementAsync(
+            workState.Text =
+                $"{taskName}：等待前方 TOF 有效测距，机械臂保持不动…";
+            var initialFront = await RequestFreshValidTofMeasurementAsync(
                 tofFrontBackDeviceId,
                 operation.Token);
-            if (initialFront is not { Valid: true })
-            {
-                throw new InvalidOperationException(
-                    $"前方 TOF 0x{tofFrontBackDeviceId:X2} 没有有效测距。");
-            }
 
             workState.Text = $"{taskName}：使能全部五台电机…";
             await EnableAllQuickTaskMotorsAsync(
@@ -2981,7 +3073,8 @@ internal sealed class MultiMotorWorkbenchForm : Form
                 wheelHundredths,
                 speedMillimetersPerSecond,
                 direction,
-                operation.Token);
+                operation.Token,
+                useGitForwardBehavior: true);
 
             var pickupEncoderPosition = await QueryPositionAsync(
                 MovingArmDeviceId,
@@ -3004,7 +3097,8 @@ internal sealed class MultiMotorWorkbenchForm : Form
                 speed,
                 acceleration,
                 wheelHundredths,
-                operation.Token);
+                operation.Token,
+                useGitForwardBehavior: true);
 
             workState.Text = $"{taskName}：移动机械臂绝对回零…";
             await RunConveyorWithArmMotionAsync(
@@ -3026,7 +3120,8 @@ internal sealed class MultiMotorWorkbenchForm : Form
                 speed,
                 acceleration,
                 wheelHundredths,
-                operation.Token);
+                operation.Token,
+                useGitForwardBehavior: true);
 
             workState.Text = $"{taskName}：旋转机械臂至 -90°…";
             await RotateArmToOutputAngleAsync(
@@ -3061,6 +3156,404 @@ internal sealed class MultiMotorWorkbenchForm : Form
         catch (Exception exception)
         {
             workState.Text = $"{taskName}失败：{exception.Message}";
+            AddLog(workState.Text);
+        }
+        finally
+        {
+            if (!completed)
+            {
+                SetMovingArmPickupEncoderPosition(direction, null);
+                SaveParameters();
+                await TryStopQuickTaskMotorsAsync();
+            }
+
+            busy = false;
+            operationCancellation = null;
+            UpdateControlState();
+        }
+    }
+
+    private async Task TakeGoodsStagedAsync(
+        QuickTaskDirection direction)
+    {
+        var taskName = GetQuickTaskName("取货", direction);
+        var armDirectionText = direction == QuickTaskDirection.Reverse
+            ? "向后"
+            : "向前";
+        var conveyorDirectionText = direction == QuickTaskDirection.Reverse
+            ? "反向"
+            : "正向";
+        if (!transport.IsConnected)
+        {
+            MessageBox.Show(this, "请先连接 CANable2。", "尚未连接");
+            return;
+        }
+
+        if (busy)
+        {
+            workState.Text =
+                "当前已有任务正在运行，请等待结束或点击“停止并释放”。";
+            return;
+        }
+
+        if (!initialized)
+        {
+            MessageBox.Show(
+                this,
+                "请先点击“初始化电机”，并确认五台电机都有在线反馈。",
+                "尚未初始化电机");
+            return;
+        }
+
+        if (!initialPositionPreset)
+        {
+            MessageBox.Show(
+                this,
+                "请先把机械臂放到初始化位置，再点击“初始化位置”。" +
+                (direction == QuickTaskDirection.Reverse
+                    ? "\n反向取货中，钩爪伸出后会按相对距离 " +
+                      $"{ReversePickupReturnDistanceMm:0} mm 移动移动机械臂。"
+                    : "\n一键取货会用绝对位置 0 返回该初始点。"),
+                "尚未初始化位置");
+            return;
+        }
+
+        var requiredDeviceIds = new[]
+        {
+            RightConveyorDeviceId,
+            MovingArmDeviceId,
+            LeftConveyorDeviceId,
+            GripperDeviceId,
+            RotatingArmDeviceId
+        };
+        var activeDeviceIds = GetActiveDeviceIds();
+        var missingDeviceIds = requiredDeviceIds
+            .Where(deviceId => !activeDeviceIds.Contains(deviceId))
+            .ToArray();
+        if (missingDeviceIds.Length > 0)
+        {
+            MessageBox.Show(
+                this,
+                $"以下电机没有在线反馈，不能执行{taskName}：\n" +
+                string.Join(
+                    "、",
+                    missingDeviceIds.Select(deviceId =>
+                        $"设备号 {deviceId}")),
+                "电机不完整");
+            return;
+        }
+
+        if (!TryReadQuickTaskMotionParameters(
+                out var speed,
+                out var acceleration,
+                out var conveyorSpeed,
+                out var conveyorAcceleration,
+                out var wheelHundredths,
+                out var speedMillimetersPerSecond))
+        {
+            return;
+        }
+
+        var gripperSpeed = ScaleProtocolValue(
+            speed,
+            QuickTaskGripperSpeedMultiplier);
+        var gripperAcceleration = ScaleProtocolValue(
+            acceleration,
+            QuickTaskGripperAccelerationMultiplier);
+        var rotationSpeed = ScaleProtocolValue(
+            speed,
+            QuickTaskRotationSpeedMultiplier);
+        var rotationAcceleration = ScaleProtocolValue(
+            acceleration,
+            QuickTaskRotationAccelerationMultiplier);
+        var pickupArmStep = direction == QuickTaskDirection.Reverse
+            ? $"检测前方 TOF：小于 {PickupFrontDistanceMm:0.0} mm " +
+              "时跳过移动机械臂定位；否则按正向相同的逻辑" +
+              $"移动到 {PickupFrontDistanceMm:0.0} mm 目标，" +
+              "并记录移动机械臂的实际编码位置"
+            : $"前方 TOF 按 {PickupFrontDistanceMm:0.0} mm " +
+              "计算运动，完成后不进行成功阈值判断，" +
+              "并记录移动机械臂的实际编码位置";
+        var pickupConveyorStep = direction == QuickTaskDirection.Reverse
+            ? "读取左侧 TOF，使用与正向相同的距离计算，但反向运行"
+            : "读取左侧 TOF，计算“当前距离 - " +
+              $"{PickupLeftStopDistanceMm:0.0} mm”，正向运行";
+        var pickupPreRotationAngle =
+            direction == QuickTaskDirection.Reverse
+                ? RotatingArmKinematics
+                    .InitialLimitToReversePickupAngleDegrees
+                : RotatingArmKinematics
+                    .InitialLimitToForwardPickupAngleDegrees;
+        var pickupReturnStep =
+            direction == QuickTaskDirection.Reverse
+                ? $"移动机械臂按相对距离 {ReversePickupReturnDistanceMm:0} mm 移动"
+                : "移动机械臂绝对回零，不撞后方挡板";
+        if (MessageBox.Show(
+                this,
+                "将按以下顺序自动执行：\n" +
+                "1. 旋转机械臂相对当前位置 " +
+                $"{pickupPreRotationAngle:+0.###;-0.###;0}°\n" +
+                $"2. 钩爪预伸出 {QuickTaskGripperPreExtendCm:0.##} cm\n" +
+                "3. 等待前方 TOF 恢复有效测距后，" +
+                $"{pickupArmStep}\n" +
+                "4. 钩爪继续伸出 8.5 cm\n" +
+                $"5. {pickupReturnStep}\n" +
+                "6. 钩爪收回 8.5 cm，保留预伸出量\n" +
+                "7. 旋转机械臂相对当前位置 -90°\n" +
+                $"8. {pickupConveyorStep}\n" +
+                "9. 传送带按计算距离一次性完成货物移动，不再分段补动\n\n" +
+                $"其余电机速度：{speed / 10000.0:0.####} m/s\n" +
+                $"钩爪速度：{gripperSpeed / 10000.0:0.####} m/s" +
+                $"（{QuickTaskGripperSpeedMultiplier} 倍）\n" +
+                $"钩爪加速度：" +
+                $"{gripperAcceleration / 10000.0:0.####} m/s²" +
+                $"（{QuickTaskGripperAccelerationMultiplier} 倍）\n" +
+                $"旋转速度：{rotationSpeed / 10000.0:0.####} m/s" +
+                $"（{QuickTaskRotationSpeedMultiplier} 倍）\n" +
+                $"其余电机加速度：" +
+                $"{acceleration / 10000.0:0.####} m/s²\n" +
+                $"旋转加速度：" +
+                $"{rotationAcceleration / 10000.0:0.####} m/s²" +
+                $"（{QuickTaskRotationAccelerationMultiplier} 倍）\n" +
+                $"传送带速度：{conveyorSpeed / 10000.0:0.####} m/s\n" +
+                $"传送带加速度：" +
+                $"{conveyorAcceleration / 10000.0:0.####} m/s²\n" +
+                $"力矩：{torqueLevel.Value:0}/15\n\n" +
+                "各轴只在实际动作阶段使能，未使用的轴不会提前动作。\n" +
+                "请确认路径无人、无障碍物，并保持“停止并释放”可操作。确认开始？",
+                taskName,
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        using var operation =
+            CancellationTokenSource.CreateLinkedTokenSource(
+                lifetimeCancellation.Token);
+        operationCancellation = operation;
+        busy = true;
+        SetMovingArmPickupEncoderPosition(direction, null);
+        SaveParameters();
+        UpdateControlState();
+
+        var completed = false;
+        try
+        {
+            workState.Text =
+                $"{taskName}：确认传送带静止并建立动作互锁…";
+            await StopConveyorPairAsync();
+            await EnsureConveyorPairStoppedAsync(operation.Token);
+
+            AddLog(
+                $"{taskName}开始：" +
+                $"机械臂将{armDirectionText}移动，" +
+                $"传送带将{conveyorDirectionText}运行；" +
+                "各轴只在实际动作阶段使能。");
+
+            workState.Text =
+                $"{taskName}：旋转机械臂相对当前位置 " +
+                $"{pickupPreRotationAngle:+0.###;-0.###;0}°…";
+            await EnableAxisForQuickTaskAsync(
+                RotatingArmDeviceId,
+                rotationSpeed,
+                rotationAcceleration,
+                operation.Token);
+            await RotateArmByRelativeOutputAngleAsync(
+                pickupPreRotationAngle,
+                rotationSpeed,
+                rotationAcceleration,
+                operation.Token);
+
+            workState.Text =
+                $"{taskName}：钩爪预伸出 " +
+                $"{QuickTaskGripperPreExtendCm:0.##} cm…";
+            await EnableAxisForQuickTaskAsync(
+                GripperDeviceId,
+                gripperSpeed,
+                gripperAcceleration,
+                operation.Token);
+            await MoveGripperStateAsync(
+                extend: true,
+                speed,
+                acceleration,
+                wheelHundredths,
+                operation.Token,
+                travelCm: QuickTaskGripperPreExtendCm);
+
+            workState.Text =
+                $"{taskName}：等待前方 TOF 有效测距，" +
+                (direction == QuickTaskDirection.Reverse
+                    ? $"判断是否小于 {PickupFrontDistanceMm:0.0} mm…"
+                    : "取得有效值后才启动移动机械臂…");
+            var initialFrontMeasurement =
+                await RequestFreshValidTofMeasurementAsync(
+                    tofFrontBackDeviceId,
+                    operation.Token);
+            var skipReversePickupArmMove =
+                direction == QuickTaskDirection.Reverse &&
+                initialFrontMeasurement.DistanceMillimeters <
+                PickupFrontDistanceMm;
+            if (skipReversePickupArmMove)
+            {
+                UpdateMovingArmTofDisplay(
+                    initialFrontMeasurement.DistanceMillimeters);
+                AddLog(
+                    $"{taskName}：前方 TOF " +
+                    $"{initialFrontMeasurement.DistanceMillimeters:0.0} mm " +
+                    $"小于设定目标 {PickupFrontDistanceMm:0.0} mm，" +
+                    "跳过移动机械臂定位，直接继续伸出钩爪。");
+            }
+            else
+            {
+                await TryStopQuickTaskMotorsAsync();
+                if (direction == QuickTaskDirection.Reverse)
+                {
+                    await EnableAxisForQuickTaskAsync(
+                        MovingArmDeviceId,
+                        speed,
+                        acceleration,
+                        operation.Token);
+                    AddLog(
+                        $"{taskName}：移动机械臂使用快捷任务使能参数，" +
+                        "不重复发送 0x0316 初始化帧。");
+                }
+                await MoveMovingArmToFrontDistanceAsync(
+                    PickupFrontDistanceMm,
+                    speed,
+                    acceleration,
+                    wheelHundredths,
+                    speedMillimetersPerSecond,
+                    direction,
+                    operation.Token,
+                    initialMeasurement: initialFrontMeasurement,
+                    configureBeforeMove:
+                        direction != QuickTaskDirection.Reverse);
+            }
+
+            var pickupEncoderPosition = await QueryPositionAsync(
+                MovingArmDeviceId,
+                operation.Token,
+                recoverBlockedAxis: true)
+                ?? throw new InvalidOperationException(
+                    "移动机械臂到达取货点后没有位置反馈，" +
+                    "不能记录送货目标。");
+            SetMovingArmPickupEncoderPosition(
+                direction,
+                pickupEncoderPosition);
+            SaveParameters();
+            AddLog(
+                $"{taskName}：已记录移动机械臂{armDirectionText}取货" +
+                $"绝对位置 {pickupEncoderPosition}，对应送货任务将复用该编码位置。");
+
+            workState.Text = $"{taskName}：伸出钩爪…";
+            await EnableAxisForQuickTaskAsync(
+                GripperDeviceId,
+                gripperSpeed,
+                gripperAcceleration,
+                operation.Token);
+            await MoveGripperStateAsync(
+                extend: true,
+                speed,
+                acceleration,
+                wheelHundredths,
+                operation.Token);
+
+            if (direction == QuickTaskDirection.Reverse)
+            {
+                workState.Text =
+                    $"{taskName}：移动机械臂按相对距离 " +
+                    $"{ReversePickupReturnDistanceMm:0} mm 移动…";
+                await StopAndReleaseAxisAsync(
+                    MovingArmDeviceId,
+                    "移动机械臂");
+                AddLog(
+                    $"{taskName}：移动机械臂已清零并释放，" +
+                    "按手动移动的干净状态重新配置 520 mm 目标。");
+                await MoveMotorCoreAsync(
+                    MovingArmDeviceId,
+                    ReversePickupReturnDistanceMm / 10.0,
+                    speed,
+                    acceleration,
+                    wheelHundredths,
+                    operation.Token,
+                    releaseWhenFinished: false,
+                    positionTolerance:
+                        QuickTaskMovingArmPositionTolerance);
+            }
+            else
+            {
+                workState.Text =
+                    $"{taskName}：移动机械臂绝对回零…";
+                await ReturnMovingArmToInitialPositionAsync(
+                    speed,
+                    acceleration,
+                    wheelHundredths,
+                    operation.Token);
+            }
+
+            workState.Text = $"{taskName}：收回钩爪…";
+            await MoveGripperStateAsync(
+                extend: false,
+                speed,
+                acceleration,
+                wheelHundredths,
+                operation.Token,
+                resultState: GripperPreExtendedState);
+
+            workState.Text =
+                $"{taskName}：旋转机械臂相对当前位置 -90°…";
+            await EnableAxisForQuickTaskAsync(
+                RotatingArmDeviceId,
+                rotationSpeed,
+                rotationAcceleration,
+                operation.Token);
+            await RotateArmByRelativeOutputAngleAsync(
+                -90.0,
+                rotationSpeed,
+                rotationAcceleration,
+                operation.Token);
+            if (direction == QuickTaskDirection.Reverse)
+            {
+                await EnableAxisForQuickTaskAsync(
+                    RotatingArmDeviceId,
+                    rotationSpeed,
+                    rotationAcceleration,
+                    operation.Token);
+                AddLog(
+                    $"{taskName}：旋转机械臂 -90° 动作完成，" +
+                    "已保持使能并确认位置反馈。");
+            }
+
+            workState.Text = $"{taskName}：传送带同步送料…";
+            await RunConveyorsUntilLeftDistanceAsync(
+                PickupLeftStopDistanceMm,
+                direction,
+                conveyorSpeed,
+                conveyorAcceleration,
+                wheelHundredths,
+                operation.Token);
+
+            completed = true;
+            workState.Text =
+                $"{taskName}完成：移动机械臂已{armDirectionText}移动" +
+                "相同的计算距离，" +
+                $"移动机械臂取货位置 " +
+                $"{GetMovingArmPickupEncoderPosition(direction)}，" +
+                $"传送带已{conveyorDirectionText}移动；各阶段使能正常。";
+            AddLog(workState.Text);
+        }
+        catch (OperationCanceledException)
+        {
+            workState.Text =
+                $"{taskName}已取消，正在停止并释放电机。";
+            AddLog(workState.Text);
+        }
+        catch (Exception exception)
+        {
+            workState.Text =
+                $"{taskName}失败：{exception.Message}";
             AddLog(workState.Text);
         }
         finally
@@ -3161,13 +3654,18 @@ internal sealed class MultiMotorWorkbenchForm : Form
         if (!string.Equals(
                 gripperState,
                 GripperRetractedState,
+                StringComparison.Ordinal) &&
+            !string.Equals(
+                gripperState,
+                GripperPreExtendedState,
                 StringComparison.Ordinal))
         {
             MessageBox.Show(
                 this,
                 $"当前记录的钩爪状态为“{gripperState}”。" +
-                $"{taskName}要求取货结束时的钩爪收回状态。",
-                "钩爪未收回");
+                $"{taskName}要求取货结束时的钩爪状态为“收回”或" +
+                $"“{GripperPreExtendedState}”。",
+                "钩爪状态不匹配");
             return;
         }
 
@@ -3199,19 +3697,25 @@ internal sealed class MultiMotorWorkbenchForm : Form
               "对应的正向计算距离，但反方向运行"
             : $"读取左侧 TOF，货物运行 {DeliveryLeftTargetDistanceMm:0.0} mm " +
               "- 初始距离，正方向运行";
+        var deliveryArmSteps = direction == QuickTaskDirection.Reverse
+            ? "4. 移动机械臂使用绝对目标回到位置 0\n" +
+              "5. 收回钩爪\n"
+            : $"4. 移动机械臂使用绝对目标到取货记录的编码位置 " +
+              $"{deliveryMovingArmTarget}\n" +
+              "5. 收回钩爪\n" +
+              "6. 移动机械臂使用绝对目标回到位置 0\n";
         if (MessageBox.Show(
                 this,
                 $"{taskName}要求机械臂处于{pickupTaskName}完成姿态：" +
-                "移动臂位置 0、旋转臂 -90°、钩爪收回。\n\n" +
+                "移动臂位置 0、旋转臂已相对当前位置完成 -90°、" +
+                $"钩爪保留预伸出量。\n\n" +
                 "将按以下顺序自动执行：\n" +
                 $"1. {conveyorStep}，" +
                 "传送带只运行一次，不做分段或补动，结束后不进行成功阈值判断\n" +
-                $"2. 旋转机械臂至 {DeliveryRotatingArmEndAngleDegrees:0.0}°\n" +
+                $"2. 旋转机械臂相对当前位置 " +
+                $"{DeliveryRotatingArmRelativeAngleDegrees:+0.0;-0.0;0}°\n" +
                 "3. 伸出钩爪\n" +
-                $"4. 移动机械臂使用绝对目标到取货记录的编码位置 " +
-                $"{deliveryMovingArmTarget}\n" +
-                "5. 收回钩爪\n" +
-                "6. 移动机械臂使用绝对目标回到位置 0\n\n" +
+                deliveryArmSteps + "\n" +
                 $"其余电机速度：{speed / 10000.0:0.####} m/s\n" +
                 $"钩爪速度：{gripperSpeed / 10000.0:0.####} m/s" +
                 $"（{QuickTaskGripperSpeedMultiplier} 倍）\n" +
@@ -3229,7 +3733,7 @@ internal sealed class MultiMotorWorkbenchForm : Form
                 $"传送带加速度：" +
                 $"{conveyorAcceleration / 10000.0:0.####} m/s²\n" +
                 $"力矩：{torqueLevel.Value:0}/15\n\n" +
-                "启动后五台电机将一直保持使能。\n" +
+                "各轴只在实际动作阶段使能，未使用的轴不会提前动作。\n" +
                 "请确认路径无人、无障碍物，并保持“停止并释放”可操作。确认开始？",
                 taskName,
                 MessageBoxButtons.YesNo,
@@ -3248,16 +3752,10 @@ internal sealed class MultiMotorWorkbenchForm : Form
         var completed = false;
         try
         {
-            workState.Text = $"{taskName}：使能全部五台电机…";
-            await EnableAllQuickTaskMotorsAsync(
-                speed,
-                rotationSpeed,
-                acceleration,
-                rotationAcceleration,
-                conveyorSpeed,
-                conveyorAcceleration,
-                wheelHundredths,
-                operation.Token);
+            workState.Text =
+                $"{taskName}：确认传送带静止并建立动作互锁…";
+            await StopConveyorPairAsync();
+            await EnsureConveyorPairStoppedAsync(operation.Token);
 
             workState.Text = $"{taskName}：传送带沿{conveyorDirectionText}调整…";
             await RunDeliveryConveyorsAndVerifyAsync(
@@ -3268,15 +3766,30 @@ internal sealed class MultiMotorWorkbenchForm : Form
                 operation.Token);
 
             workState.Text =
-                $"{taskName}：旋转机械臂至 " +
-                $"{DeliveryRotatingArmEndAngleDegrees:0.0}°…";
-            await RotateArmToOutputAngleAsync(
-                DeliveryRotatingArmEndAngleDegrees,
+                $"{taskName}：确认传送带完全停止后再旋转机械臂…";
+            await StopConveyorPairAsync();
+            await EnsureConveyorPairStoppedAsync(operation.Token);
+
+            workState.Text =
+                $"{taskName}：旋转机械臂相对当前位置 " +
+                $"{DeliveryRotatingArmRelativeAngleDegrees:+0.0;-0.0;0}°…";
+            await EnableAxisForQuickTaskAsync(
+                RotatingArmDeviceId,
+                rotationSpeed,
+                rotationAcceleration,
+                operation.Token);
+            await RotateArmByRelativeOutputAngleAsync(
+                DeliveryRotatingArmRelativeAngleDegrees,
                 rotationSpeed,
                 rotationAcceleration,
                 operation.Token);
 
             workState.Text = $"{taskName}：伸出钩爪…";
+            await EnableAxisForQuickTaskAsync(
+                GripperDeviceId,
+                gripperSpeed,
+                gripperAcceleration,
+                operation.Token);
             await MoveGripperStateAsync(
                 extend: true,
                 speed,
@@ -3284,40 +3797,62 @@ internal sealed class MultiMotorWorkbenchForm : Form
                 wheelHundredths,
                 operation.Token);
 
-            workState.Text =
-                $"{taskName}：移动机械臂到取货位置 " +
-                $"{deliveryMovingArmTarget}…";
-            await RunConveyorWithArmMotionAsync(
-                interfaceDirection:
-                    GetQuickTaskInterfaceDirection(direction),
-                speed: conveyorSpeed,
-                acceleration: conveyorAcceleration,
-                wheelHundredths,
-                armToken => MoveMovingArmToRecordedPickupPositionAsync(
+            await TryStopQuickTaskMotorsAsync();
+            if (direction == QuickTaskDirection.Reverse)
+            {
+                workState.Text =
+                    $"{taskName}：移动机械臂前进至绝对位置 0…";
+                await EnableAxisForQuickTaskAsync(
+                    MovingArmDeviceId,
+                    speed,
+                    acceleration,
+                    operation.Token);
+                await ReturnMovingArmToInitialPositionAsync(
+                    speed,
+                    acceleration,
+                    wheelHundredths,
+                    operation.Token,
+                    targetType: MotorProtocol.AbsoluteTarget);
+            }
+            else
+            {
+                workState.Text =
+                    $"{taskName}：移动机械臂到取货位置 " +
+                    $"{deliveryMovingArmTarget}…";
+                await MoveMovingArmToRecordedPickupPositionAsync(
                     deliveryMovingArmTarget,
                     speed,
                     acceleration,
                     wheelHundredths,
                     direction,
-                    armToken),
-                operation.Token);
+                    operation.Token);
+            }
 
             workState.Text = $"{taskName}：收回钩爪…";
+            await EnableAxisForQuickTaskAsync(
+                GripperDeviceId,
+                gripperSpeed,
+                gripperAcceleration,
+                operation.Token);
             await MoveGripperStateAsync(
                 extend: false,
                 speed,
                 acceleration,
                 wheelHundredths,
-                operation.Token);
-
-            workState.Text =
-                $"{taskName}：移动机械臂{returnDirectionText}至绝对位置 0…";
-            await ReturnMovingArmToInitialPositionAsync(
-                speed,
-                acceleration,
-                wheelHundredths,
                 operation.Token,
-                targetType: MotorProtocol.AbsoluteTarget);
+                resultState: GripperPreExtendedState);
+
+            if (direction != QuickTaskDirection.Reverse)
+            {
+                workState.Text =
+                    $"{taskName}：移动机械臂{returnDirectionText}至绝对位置 0…";
+                await ReturnMovingArmToInitialPositionAsync(
+                    speed,
+                    acceleration,
+                    wheelHundredths,
+                    operation.Token,
+                    targetType: MotorProtocol.AbsoluteTarget);
+            }
 
             completed = true;
             workState.Text =
@@ -3325,9 +3860,12 @@ internal sealed class MultiMotorWorkbenchForm : Form
                 (direction == QuickTaskDirection.Reverse
                     ? "已按相同距离反方向结束，"
                     : "已按正向计算距离结束，") +
-                $"移动机械臂已到取货位置 " +
-                $"{deliveryMovingArmTarget} 并返回位置 0；" +
-                "五轴保持使能。";
+                (direction == QuickTaskDirection.Reverse
+                    ? "移动机械臂已在伸出钩爪后回到位置 0；"
+                    : $"移动机械臂已到取货位置 " +
+                      $"{deliveryMovingArmTarget} 并返回位置 0；") +
+                $"钩爪保留 {QuickTaskGripperPreExtendCm:0.##} cm 伸出量；" +
+                "各阶段使能正常。";
             AddLog(workState.Text);
         }
         catch (OperationCanceledException)
@@ -3367,41 +3905,20 @@ internal sealed class MultiMotorWorkbenchForm : Form
         conveyorAcceleration = 0;
         wheelHundredths = 0;
         speedMillimetersPerSecond = 0;
-        if (!TryReadPositiveDouble(
-                speedMetersPerSecond,
-                out var speedMetersPerSecondValue) ||
-            !TryReadPositiveDouble(
-                accelerationMetersPerSecond2,
-                out var accelerationMetersPerSecond2Value) ||
-            !TryReadPositiveDouble(
-                conveyorSpeedMetersPerSecond,
-                out var conveyorSpeedMetersPerSecondValue) ||
-            !TryReadPositiveDouble(
-                conveyorAccelerationMetersPerSecond2,
-                out var conveyorAccelerationMetersPerSecond2Value) ||
-            !TryReadPositiveDouble(wheelDiameterMm, out var wheelMm) ||
+        if (!TryReadPositiveDouble(wheelDiameterMm, out var wheelMm) ||
             wheelMm > 655.35)
         {
             MessageBox.Show(
                 this,
-                "传送带及其余电机的速度、加速度和轮径必须是有效正数，" +
-                "轮径不能超过 655.35 mm。",
+                "轮径必须是有效正数，且不能超过 655.35 mm。",
                 "快捷任务参数错误");
             return false;
         }
 
-        speed = checked((uint)Math.Round(
-            speedMetersPerSecondValue * 10000.0,
-            MidpointRounding.AwayFromZero));
-        acceleration = checked((uint)Math.Round(
-            accelerationMetersPerSecond2Value * 10000.0,
-            MidpointRounding.AwayFromZero));
-        conveyorSpeed = checked((uint)Math.Round(
-            conveyorSpeedMetersPerSecondValue * 10000.0,
-            MidpointRounding.AwayFromZero));
-        conveyorAcceleration = checked((uint)Math.Round(
-            conveyorAccelerationMetersPerSecond2Value * 10000.0,
-            MidpointRounding.AwayFromZero));
+        speed = QuickTaskBaseSpeedProtocol;
+        acceleration = QuickTaskBaseAccelerationProtocol;
+        conveyorSpeed = QuickTaskConveyorSpeedProtocol;
+        conveyorAcceleration = QuickTaskConveyorAccelerationProtocol;
         wheelHundredths = GetWheelHundredthsForSlot(
             MovingArmDeviceId,
             wheelMm);
@@ -3568,7 +4085,8 @@ internal sealed class MultiMotorWorkbenchForm : Form
                 useTofPredictiveStop: false,
                 fixedTofStopDistanceMm:
                     DeliveryLeftTargetDistanceMm -
-                    DeliveryTofStopMarginMm);
+                    DeliveryTofStopMarginMm,
+                configureBeforeMove: false);
         }
 
         var final = await RequestFreshTofMeasurementAsync(
@@ -3616,9 +4134,12 @@ internal sealed class MultiMotorWorkbenchForm : Form
             (direction == QuickTaskDirection.Reverse ? "后" : "前") +
             $"移动 {travelMm:0.0} mm，" +
             "使用取货段已验证的相对距离运动。");
-        await MoveByCalibratedDistanceCoreAsync(
+        AddLog(
+            $"快捷任务移动机械臂改用手动移动入口，执行 " +
+            $"{signedTravelMm:+0.0;-0.0;0} mm 相对目标。");
+        await MoveMotorCoreAsync(
             MovingArmDeviceId,
-            signedTravelMm,
+            signedTravelMm / 10.0,
             speed,
             acceleration,
             wheelHundredths,
@@ -3660,17 +4181,16 @@ internal sealed class MultiMotorWorkbenchForm : Form
         ushort wheelHundredths,
         double speedMillimetersPerSecond,
         QuickTaskDirection direction,
-        CancellationToken token)
+        CancellationToken token,
+        bool useGitForwardBehavior = false,
+        Tof8Measurement? initialMeasurement = null,
+        bool configureBeforeMove = true)
     {
         _ = speedMillimetersPerSecond;
-        var initial = await RequestFreshTofMeasurementAsync(
-            tofFrontBackDeviceId,
-            token);
-        if (initial is not { Valid: true })
-        {
-            throw new InvalidOperationException(
-                "移动机械臂开始前没有有效的前方 TOF 数据。");
-        }
+        var initial = initialMeasurement ??
+            await RequestFreshValidTofMeasurementAsync(
+                tofFrontBackDeviceId,
+                token);
 
         var currentDistanceMm = initial.DistanceMillimeters;
         var requestedTravelMm = currentDistanceMm - targetDistanceMm;
@@ -3698,14 +4218,36 @@ internal sealed class MultiMotorWorkbenchForm : Form
             $"目标 {targetDistanceMm:0.0} mm = " +
             $"{directionText} {requestedTravelMm:0.0} mm；" +
             "完成后不进行成功阈值判断。");
-        await MoveByCalibratedDistanceCoreAsync(
-            MovingArmDeviceId,
-            signedTravelMm,
-            speed,
-            acceleration,
-            wheelHundredths,
-            token,
-            releaseWhenFinished: false);
+        if (useGitForwardBehavior)
+        {
+            await MoveByCalibratedDistanceCoreAsync(
+                MovingArmDeviceId,
+                signedTravelMm,
+                speed,
+                acceleration,
+                wheelHundredths,
+                token,
+                releaseWhenFinished: false,
+                configureBeforeMove: configureBeforeMove);
+        }
+        else
+        {
+            workState.Text =
+                $"前方 TOF {currentDistanceMm:0.0} mm，移动机械臂" +
+                $"{directionText}运动…";
+            AddLog(
+                $"快捷任务移动机械臂改用手动移动入口，执行 " +
+                $"{signedTravelMm:+0.0;-0.0;0} mm 相对目标。");
+            await MoveMotorCoreAsync(
+                MovingArmDeviceId,
+                signedTravelMm / 10.0,
+                speed,
+                acceleration,
+                wheelHundredths,
+                token,
+                releaseWhenFinished: false,
+                configureBeforeMove: configureBeforeMove);
+        }
 
         var finalMeasurement = await RequestFreshTofMeasurementAsync(
             tofFrontBackDeviceId,
@@ -4032,24 +4574,39 @@ internal sealed class MultiMotorWorkbenchForm : Form
         uint acceleration,
         ushort wheelHundredths,
         CancellationToken token,
-        bool allowPhysicalStop = true)
+        bool allowPhysicalStop = true,
+        double? travelCm = null,
+        string? resultState = null,
+        bool useGitForwardBehavior = false)
     {
+        var requestedTravelCm = travelCm ?? GripperTravelCm;
         var signedTravelMm =
-            (extend ? 1.0 : -1.0) * GripperTravelCm * 10.0;
+            (extend ? 1.0 : -1.0) * requestedTravelCm * 10.0;
         var quickTaskSpeed = ScaleProtocolValue(
             speed,
             QuickTaskGripperSpeedMultiplier);
         var quickTaskAcceleration = ScaleProtocolValue(
             acceleration,
             QuickTaskGripperAccelerationMultiplier);
-        var result = await MoveByCalibratedDistanceCoreAsync(
-            GripperDeviceId,
-            signedTravelMm,
-            quickTaskSpeed,
-            quickTaskAcceleration,
-            wheelHundredths,
-            token,
-            releaseWhenFinished: false);
+        var result = useGitForwardBehavior
+            ? await MoveByCalibratedDistanceCoreAsync(
+                GripperDeviceId,
+                signedTravelMm,
+                quickTaskSpeed,
+                quickTaskAcceleration,
+                wheelHundredths,
+                token,
+                releaseWhenFinished: false)
+            : await MoveByCalibratedDistanceCoreAsync(
+                GripperDeviceId,
+                signedTravelMm,
+                quickTaskSpeed,
+                quickTaskAcceleration,
+                wheelHundredths,
+                token,
+                releaseWhenFinished: false,
+                recoverCommunicationError: true,
+                configureBeforeMove: false);
         var canAdvance = GripperMotion.CanAdvanceToNextState(
             result.TargetReached,
             result.SelfMoved,
@@ -4066,9 +4623,12 @@ internal sealed class MultiMotorWorkbenchForm : Form
 
         var stoppedAtLoadOrLimit =
             !result.TargetReached && result.SelfMoved;
-        gripperState = extend
-            ? GripperExtendedState
-            : GripperRetractedState;
+        gripperState = resultState ??
+            (extend
+                ? requestedTravelCm >= GripperTravelCm
+                    ? GripperExtendedState
+                    : GripperPreExtendedState
+                : GripperRetractedState);
         SaveParameters();
         RefreshMotorCards();
         AddLog(stoppedAtLoadOrLimit
@@ -4158,6 +4718,45 @@ internal sealed class MultiMotorWorkbenchForm : Form
             token);
         AddLog(
             $"旋转机械臂到位：输出端 {outputAngleDegrees:0.###}°，" +
+            $"速度 {speed / 10000.0:0.####} m/s" +
+            $"（配置值 {QuickTaskRotationSpeedMultiplier} 倍），" +
+            $"加速度 {acceleration / 10000.0:0.####} m/s²" +
+            $"（配置值 {QuickTaskRotationAccelerationMultiplier} 倍），" +
+            "保持使能。");
+    }
+
+    private async Task RotateArmByRelativeOutputAngleAsync(
+        double outputAngleDegrees,
+        uint speed,
+        uint acceleration,
+        CancellationToken token)
+    {
+        var targetCounts =
+            RotatingArmKinematics.OutputAngleToCounts(outputAngleDegrees);
+        var toleranceCounts = Math.Max(
+            PositionTolerance,
+            checked((int)Math.Round(
+                RotatingArmKinematics.OutputCountsPerTurn / 360.0,
+                MidpointRounding.AwayFromZero)));
+        var timeoutSeconds = Math.Clamp(
+            Math.Abs(targetCounts) / Math.Max(1.0, speed) +
+            speed / Math.Max(1.0, acceleration) +
+            20.0,
+            25.0,
+            600.0);
+        await ExecutePositionTargetAsync(
+            RotatingArmDeviceId,
+            targetCounts,
+            MotorProtocol.RelativeTarget,
+            toleranceCounts,
+            TimeSpan.FromSeconds(timeoutSeconds),
+            token,
+            acceptControllerCompletionNotice: true,
+            completionToleranceCounts:
+                RotatingArmKinematics.OutputAngleToCounts(3.0));
+        AddLog(
+            $"旋转机械臂相对运动完成：输出端 " +
+            $"{outputAngleDegrees:+0.###;-0.###;0}°，" +
             $"速度 {speed / 10000.0:0.####} m/s" +
             $"（配置值 {QuickTaskRotationSpeedMultiplier} 倍），" +
             $"加速度 {acceleration / 10000.0:0.####} m/s²" +
@@ -4292,6 +4891,91 @@ internal sealed class MultiMotorWorkbenchForm : Form
         }
     }
 
+    private async Task EnableAxisForQuickTaskAsync(
+        int deviceId,
+        uint speed,
+        uint acceleration,
+        CancellationToken token)
+    {
+        var commandStartFrame = FrameCount();
+        await SendAsync(
+            MotorProtocol.BuildSpeed(
+                speed,
+                deviceId,
+                ByteOrderMode.LittleEndian),
+            true,
+            token);
+        await SendAsync(
+            MotorProtocol.BuildAcceleration(
+                acceleration,
+                deviceId,
+                ByteOrderMode.LittleEndian),
+            true,
+            token);
+        await SendAsync(
+            MotorProtocol.BuildEnable(deviceId, enable: true),
+            true,
+            token);
+        await Task.Delay(
+            AxisEnableSettleMilliseconds,
+            token);
+        var position = await QueryPositionAsync(deviceId, token);
+        for (var attempt = 1;
+             position is null && attempt <= AxisEnableReconnectAttempts;
+             attempt++)
+        {
+            AddLog(
+                $"设备号 {deviceId} 使能后未返回位置，" +
+                $"立即重连 CANable2 并重新查询" +
+                $"（{attempt}/{AxisEnableReconnectAttempts}）。");
+            position = await ReconnectCanAndQueryPositionAsync(
+                deviceId,
+                token);
+        }
+
+        if (position is null)
+        {
+            AddLog(
+                $"设备号 {deviceId} 连续重连后仍无位置反馈，" +
+                "进入完整恢复流程。");
+            position = await QueryPositionAsync(
+                deviceId,
+                token,
+                recoverBlockedAxis: true);
+        }
+
+        if (TryGetAxisMotionError(
+                deviceId,
+                commandStartFrame,
+                out var errorCode,
+                out var errorDescription))
+        {
+            if (errorCode == MotorProtocol.CommunicationInterruptedError &&
+                position is not null)
+            {
+                AddLog(
+                    $"设备号 {deviceId} 使能后报告 " +
+                    $"0x{errorCode:X4}：{errorDescription}，但位置反馈仍有效；" +
+                    "继续发送本次目标，并由后续位置与 TOF 结果确认是否执行。");
+            }
+            else
+            {
+                throw new InvalidOperationException(
+                    $"设备号 {deviceId} 在快捷任务使能后返回电机错误 " +
+                    $"0x{errorCode:X4}：{errorDescription}。" +
+                    "已阻止下发运动目标；请先重新执行装置初始化。");
+            }
+        }
+
+        if (position is null)
+        {
+            throw new InvalidOperationException(
+                $"设备号 {deviceId} 连续 " +
+                $"{AxisEnableReconnectAttempts} 次重连后仍没有位置反馈，" +
+                "请检查电机控制器通信。");
+        }
+    }
+
     private async Task ConfigureAxisForQuickTaskAsync(
         int deviceId,
         uint speed,
@@ -4337,10 +5021,40 @@ internal sealed class MultiMotorWorkbenchForm : Form
             MotorProtocol.BuildEnable(deviceId, enable: true),
             true,
             token);
-        if (await QueryPositionAsync(deviceId, token) is null)
+        await Task.Delay(
+            AxisEnableSettleMilliseconds,
+            token);
+        int? position = null;
+        for (var attempt = 1;
+             attempt <= AxisEnablePositionQueryAttempts;
+             attempt++)
+        {
+            position = await QueryPositionAsync(deviceId, token);
+            if (position is not null)
+            {
+                break;
+            }
+
+            if (attempt >= AxisEnablePositionQueryAttempts)
+            {
+                break;
+            }
+
+            AddLog(
+                $"设备号 {deviceId} 使能并稳定 " +
+                $"{AxisEnableSettleMilliseconds} ms 后未返回位置，" +
+                "直接重发当前位置查询" +
+                $"（下一次 {attempt + 1}/{AxisEnablePositionQueryAttempts}）。");
+            await Task.Delay(50, token);
+        }
+
+        if (position is null)
         {
             throw new InvalidOperationException(
-                $"设备号 {deviceId} 没有位置反馈，快捷任务已中止。");
+                $"设备号 {deviceId} 使能并稳定 " +
+                $"{AxisEnableSettleMilliseconds} ms 后连续 " +
+                $"{AxisEnablePositionQueryAttempts} 次位置查询均无应答，" +
+                "请检查电机控制器通信。");
         }
     }
 
@@ -4350,14 +5064,16 @@ internal sealed class MultiMotorWorkbenchForm : Form
         byte targetType,
         int toleranceCounts,
         TimeSpan timeout,
-        CancellationToken token)
+        CancellationToken token,
+        bool acceptControllerCompletionNotice = false,
+        int? completionToleranceCounts = null)
     {
         var startPosition = await QueryPositionAsync(
                 deviceId,
                 token,
                 recoverBlockedAxis: true)
             ?? throw new InvalidOperationException(
-                $"设备号 {deviceId} 清除滞留目标后仍无位置反馈，" +
+                $"设备号 {deviceId} 自动刷新固定电机后仍无位置反馈，" +
                 "请复位电机控制板并重新初始化。");
         var expectedPosition = targetType == MotorProtocol.RelativeTarget
             ? checked(startPosition + targetCounts)
@@ -4373,6 +5089,7 @@ internal sealed class MultiMotorWorkbenchForm : Form
         var lastPositionFeedbackAt = startedAt;
         var missedPositionFeedback = 0;
         var recoveryAttempts = 0;
+        var targetStartFrame = FrameCount();
         await SendAsync(
             MotorProtocol.BuildTargetPosition(
                 targetCounts,
@@ -4451,6 +5168,33 @@ internal sealed class MultiMotorWorkbenchForm : Form
                 return value;
             }
 
+            var controllerCompletionTolerance = Math.Max(
+                toleranceCounts,
+                completionToleranceCounts ?? 0);
+            if (acceptControllerCompletionNotice &&
+                DateTimeOffset.Now - startedAt >=
+                    TimeSpan.FromMilliseconds(200) &&
+                Math.Abs(value - expectedPosition) <=
+                    controllerCompletionTolerance &&
+                FramesSince(targetStartFrame).Any(frame =>
+                    frame.Id == checked((uint)(0x0100 + deviceId)) &&
+                    frame.Data.Length == 2 &&
+                    BinaryPrimitives.ReadUInt16LittleEndian(frame.Data) ==
+                        0x1234))
+            {
+                var deviationCounts = value - expectedPosition;
+                AddLog(
+                    $"设备号 {deviceId} 收到控制器完成通知，" +
+                    $"位置偏差 {deviationCounts:+0;-0;0} 个计数" +
+                    (IsRotatingArmSlot(deviceId)
+                        ? "，输出端偏差 " +
+                          $"{RotatingArmKinematics.CountsToOutputAngle(deviationCounts):+0.000;-0.000;0.000}°"
+                        : string.Empty) +
+                    $"，在完成判定容差 " +
+                    $"{controllerCompletionTolerance} 个计数内，继续执行。");
+                return value;
+            }
+
             if (Math.Abs(value - lastPosition) > 0)
             {
                 lastPositionChangeAt = DateTimeOffset.Now;
@@ -4498,6 +5242,49 @@ internal sealed class MultiMotorWorkbenchForm : Form
         return null;
     }
 
+    private async Task<Tof8Measurement> RequestFreshValidTofMeasurementAsync(
+        int deviceId,
+        CancellationToken token)
+    {
+        var waitStartedAt = DateTimeOffset.Now;
+        var lastStatusLogAt = waitStartedAt;
+        while (true)
+        {
+            var requestedAt = DateTimeOffset.Now;
+            await SendAsync(
+                Tof8Protocol.BuildMeasurementRequest(deviceId),
+                false,
+                token);
+            var measurement = await WaitForFreshValidTofMeasurementAsync(
+                deviceId,
+                requestedAt,
+                TofResponseTimeoutMilliseconds,
+                token);
+            if (measurement is { Valid: true })
+            {
+                AddLog(
+                    $"TOF 0x{deviceId:X2} 已恢复有效测距 " +
+                    $"{measurement.DistanceMillimeters:0.0} mm，" +
+                    $"等待 {(DateTimeOffset.Now - waitStartedAt).TotalSeconds:0.0} 秒，" +
+                    "继续执行移动机械臂运动。");
+                return measurement;
+            }
+
+            var now = DateTimeOffset.Now;
+            if (now - lastStatusLogAt >= TimeSpan.FromSeconds(1))
+            {
+                lastStatusLogAt = now;
+                workState.Text =
+                    $"等待前方 TOF 恢复有效测距 " +
+                    $"{(now - waitStartedAt).TotalSeconds:0.0} 秒…";
+                AddLog(
+                    $"前方 TOF 0x{deviceId:X2} 仍为无效值，" +
+                    $"已等待 {(now - waitStartedAt).TotalSeconds:0.0} 秒，" +
+                    "移动机械臂保持不动并继续等待。");
+            }
+        }
+    }
+
     private async Task<Tof8Measurement?> GetStableTofMeasurementAsync(
         int deviceId,
         int sampleCount,
@@ -4542,6 +5329,41 @@ internal sealed class MultiMotorWorkbenchForm : Form
         {
             var measurement = GetLatestTofMeasurement(deviceId);
             if (measurement is not null &&
+                measurement.ReceivedAt >= requestedAt)
+            {
+                return measurement;
+            }
+
+            var remainingMilliseconds =
+                (deadline - DateTimeOffset.Now).TotalMilliseconds;
+            if (remainingMilliseconds <= 0.0)
+            {
+                return null;
+            }
+
+            await Task.Delay(
+                Math.Min(
+                    TofResponsePollMilliseconds,
+                    Math.Max(
+                        1,
+                        (int)Math.Ceiling(remainingMilliseconds))),
+                token);
+        }
+    }
+
+    private async Task<Tof8Measurement?>
+        WaitForFreshValidTofMeasurementAsync(
+            int deviceId,
+            DateTimeOffset requestedAt,
+            int timeoutMilliseconds,
+            CancellationToken token)
+    {
+        var deadline = DateTimeOffset.Now.AddMilliseconds(
+            timeoutMilliseconds);
+        while (true)
+        {
+            var measurement = GetLatestTofMeasurement(deviceId);
+            if (measurement is { Valid: true } &&
                 measurement.ReceivedAt >= requestedAt)
             {
                 return measurement;
@@ -4631,6 +5453,73 @@ internal sealed class MultiMotorWorkbenchForm : Form
                     $"停止设备号 {deviceId} 失败：{exception.Message}");
             }
         }
+    }
+
+    private async Task EnsureConveyorPairStoppedAsync(
+        CancellationToken token)
+    {
+        var conveyorDeviceIds = new[]
+        {
+            LeftConveyorDeviceId,
+            RightConveyorDeviceId
+        };
+        var previousPositions = new Dictionary<int, int>();
+        DateTimeOffset? stableSince = null;
+        var startedAt = DateTimeOffset.Now;
+        while (DateTimeOffset.Now - startedAt <
+               ConveyorStopConfirmationTimeout)
+        {
+            token.ThrowIfCancellationRequested();
+            var stationary = true;
+            foreach (var deviceId in conveyorDeviceIds)
+            {
+                var position = await QueryPositionOnceAsync(
+                    deviceId,
+                    token);
+                if (position is not int value ||
+                    (previousPositions.TryGetValue(
+                         deviceId,
+                         out var previous) &&
+                     Math.Abs(value - previous) >
+                     ConveyorStopPositionTolerance))
+                {
+                    stationary = false;
+                }
+
+                if (position is int current)
+                {
+                    previousPositions[deviceId] = current;
+                }
+            }
+
+            if (stationary)
+            {
+                stableSince ??= DateTimeOffset.Now;
+                if (DateTimeOffset.Now - stableSince >=
+                    ConveyorStopStableDuration)
+                {
+                    AddLog(
+                        $"传送带静止确认：设备号 " +
+                        $"{LeftConveyorDeviceId} + " +
+                        $"{RightConveyorDeviceId} 在 " +
+                        $"{ConveyorStopStableDuration.TotalMilliseconds:0} ms " +
+                        "内位置稳定，允许机械臂动作。");
+                    return;
+                }
+            }
+            else
+            {
+                stableSince = null;
+            }
+
+            await Task.Delay(
+                ConveyorStopPollMilliseconds,
+                token);
+        }
+
+        throw new TimeoutException(
+            "传送带未能在规定时间内确认静止；" +
+            "为避免机械臂与传送带同时运动，已阻止后续动作。");
     }
 
     private async Task TryStopQuickTaskMotorsAsync()
@@ -5105,40 +5994,23 @@ internal sealed class MultiMotorWorkbenchForm : Form
             return;
         }
 
-        if (!TryReadPositiveDouble(
-                speedMetersPerSecond,
-                out var speedMetersPerSecondValue) ||
-            !TryReadPositiveDouble(
-                accelerationMetersPerSecond2,
-                out var accelerationMetersPerSecond2Value) ||
-            !TryReadPositiveDouble(wheelDiameterMm, out var wheelMm) ||
+        if (!TryReadPositiveDouble(wheelDiameterMm, out var wheelMm) ||
             wheelMm > 655.35)
         {
             MessageBox.Show(
                 this,
-                "速度、加速度和轮径必须是有效正数，且轮径不能超过 655.35 mm。",
+                "轮径必须是有效正数，" +
+                "且轮径不能超过 655.35 mm。",
                 "参数错误");
             return;
         }
 
-        var speed = checked((uint)Math.Round(
-            speedMetersPerSecondValue * 10000.0,
-            MidpointRounding.AwayFromZero));
-        var acceleration = checked((uint)Math.Round(
-            accelerationMetersPerSecond2Value * 10000.0,
-            MidpointRounding.AwayFromZero));
-        var rotationSpeed = ScaleProtocolValue(
-            speed,
-            ManualRotationSpeedMultiplier);
-        var rotationAcceleration = ScaleProtocolValue(
-            acceleration,
-            ManualRotationAccelerationMultiplier);
-        var gripperSpeed = ScaleProtocolValue(
-            speed,
-            ManualGripperSpeedMultiplier);
-        var gripperAcceleration = ScaleProtocolValue(
-            acceleration,
-            ManualGripperAccelerationMultiplier);
+        var rotationSpeed = DeviceInitializationRotatingArmSpeedProtocol;
+        var rotationAcceleration =
+            DeviceInitializationRotatingArmAccelerationProtocol;
+        var gripperSpeed = DeviceInitializationGripperSpeedProtocol;
+        var gripperAcceleration =
+            DeviceInitializationGripperAccelerationProtocol;
         var wheelHundredths = GetWheelHundredthsForSlot(
             MovingArmDeviceId,
             wheelMm);
@@ -5175,21 +6047,18 @@ internal sealed class MultiMotorWorkbenchForm : Form
                 "输出端相对目标\n" +
                 $"3. 钩爪发送 " +
                 $"{DeviceInitializationGripperDistanceCm:0.###} cm 相对目标\n" +
-                $"4. 每一轴连续 " +
-                $"{DeviceInitializationStopDuration.TotalSeconds:0.#} 秒无位移" +
-                "即判定为碰到机械限位，立即停止并释放，然后继续下一轴\n" +
+                "4. 每个轴位置稳定后，同时检查最近是否出现方向正确的" +
+                "持续力矩；确认运动受阻后立即停止并释放，然后继续下一轴\n" +
                 "5. 三轴均到限位后，将移动机械臂、旋转机械臂、钩爪和" +
                 "左右传送带当前位置全部设为 0，并重建移动机械臂 TOF 零点\n\n" +
-                $"移动速度：{speedMetersPerSecondValue:0.####} m/s\n" +
-                $"移动加速度：{accelerationMetersPerSecond2Value:0.####} m/s²\n" +
-                $"旋转速度：{rotationSpeed / 10000.0:0.####} m/s" +
-                $"（界面值 {ManualRotationSpeedMultiplier} 倍）\n" +
-                $"旋转加速度：{rotationAcceleration / 10000.0:0.####} m/s²" +
-                $"（界面值 {ManualRotationAccelerationMultiplier} 倍）\n\n" +
-                $"钩爪速度：{gripperSpeed / 10000.0:0.####} m/s" +
-                $"（界面值 {ManualGripperSpeedMultiplier} 倍）\n" +
-                $"钩爪加速度：{gripperAcceleration / 10000.0:0.####} m/s²" +
-                $"（界面值 {ManualGripperAccelerationMultiplier} 倍）\n\n" +
+                $"移动速度：" +
+                $"{DeviceInitializationMovingArmSpeedProtocol / 10000.0:0.####} m/s\n" +
+                $"移动加速度：" +
+                $"{DeviceInitializationMovingArmAccelerationProtocol / 10000.0:0.####} m/s²\n" +
+                $"旋转速度：{rotationSpeed / 10000.0:0.####} m/s\n" +
+                $"旋转加速度：{rotationAcceleration / 10000.0:0.####} m/s²\n\n" +
+                $"钩爪速度：{gripperSpeed / 10000.0:0.####} m/s\n" +
+                $"钩爪加速度：{gripperAcceleration / 10000.0:0.####} m/s²\n\n" +
                 "请确认机械臂路径无人、无障碍物，并保持“停止并释放”可操作。" +
                 "确认开始？",
                 "装置初始化",
@@ -5218,8 +6087,8 @@ internal sealed class MultiMotorWorkbenchForm : Form
             await RunAxisToMechanicalLimitAsync(
                 MovingArmDeviceId,
                 movingTargetCounts,
-                speed,
-                acceleration,
+                DeviceInitializationMovingArmSpeedProtocol,
+                DeviceInitializationMovingArmAccelerationProtocol,
                 wheelHundredths,
                 "移动机械臂",
                 movingCountsPerMillimeter,
@@ -5236,8 +6105,16 @@ internal sealed class MultiMotorWorkbenchForm : Form
                 RotatingArmKinematics.ProtocolCountsPerMillimeter,
                 operation.Token);
 
+            workState.Text =
+                "装置初始化：旋转完成，正在快速重连 CANable2…";
+            if (!await ReconnectCanForOperationAsync(operation.Token))
+            {
+                throw new InvalidOperationException(
+                    "旋转机械臂完成后 CANable2 自动重连失败。");
+            }
+
             workState.Text = "装置初始化 3/4：钩爪寻找机械限位…";
-            await RunAxisToMechanicalLimitAsync(
+            await RunGripperInitializationWithRefreshAsync(
                 GripperDeviceId,
                 gripperTargetCounts,
                 gripperSpeed,
@@ -5283,6 +6160,76 @@ internal sealed class MultiMotorWorkbenchForm : Form
         }
     }
 
+    private async Task RunGripperInitializationWithRefreshAsync(
+        int deviceId,
+        int targetCounts,
+        uint speed,
+        uint acceleration,
+        ushort wheelHundredths,
+        string axisName,
+        double countsPerMillimeter,
+        CancellationToken token)
+    {
+        const int maximumAttempts = 3;
+        Exception? lastFailure = null;
+        for (var attempt = 1;
+             attempt <= maximumAttempts;
+             attempt++)
+        {
+            if (attempt > 1)
+            {
+                AddLog(
+                    $"钩爪位置反馈异常，执行第 {attempt - 1} 次 CAN 重连后" +
+                    "重新执行钩爪初始化。");
+                if (!await ReconnectCanForOperationAsync(token))
+                {
+                    throw new InvalidOperationException(
+                        "CANable2 自动重连失败，钩爪初始化已停止。");
+                }
+            }
+
+            try
+            {
+                await RunAxisToMechanicalLimitAsync(
+                    deviceId,
+                    targetCounts,
+                    speed,
+                    acceleration,
+                    wheelHundredths,
+                    axisName,
+                    countsPerMillimeter,
+                    token);
+                return;
+            }
+            catch (InvalidOperationException exception)
+                when (IsMissingPositionFeedbackFailure(exception))
+            {
+                lastFailure = exception;
+                AddLog(
+                    $"钩爪初始化缺少位置反馈" +
+                    $"（第 {attempt}/{maximumAttempts} 次）：" +
+                    exception.Message);
+            }
+        }
+
+        AddLog("钩爪初始化最后一次执行 CAN 重连。");
+        await ReconnectCanForOperationAsync(token);
+        throw new InvalidOperationException(
+            "钩爪连续重连 CAN 后仍没有位置反馈，装置初始化已停止。",
+            lastFailure);
+    }
+
+    private static bool IsMissingPositionFeedbackFailure(
+        InvalidOperationException exception)
+    {
+        return exception.Message.Contains(
+                   "没有位置反馈",
+                   StringComparison.Ordinal) ||
+               exception.Message.Contains(
+                   "无位置反馈",
+                   StringComparison.Ordinal);
+    }
+
     private async Task RunAxisToMechanicalLimitAsync(
         int deviceId,
         int targetCounts,
@@ -5304,6 +6251,10 @@ internal sealed class MultiMotorWorkbenchForm : Form
             speed,
             acceleration,
             countsPerMillimeter);
+        var movementDirection = Math.Sign(targetCounts);
+        var torqueThreshold = IsMovingArmSlot(deviceId)
+            ? DeviceInitializationMovingArmTorqueThreshold
+            : DeviceInitializationOtherTorqueThreshold;
         try
         {
             await ConfigureAxisForQuickTaskAsync(
@@ -5323,6 +6274,7 @@ internal sealed class MultiMotorWorkbenchForm : Form
             var lastPosition = startPosition;
             var lastPositionChangeAt = startedAt;
             var missedPositionFeedback = 0;
+            var targetStartFrame = FrameCount();
 
             AddLog(
                 $"装置初始化：{axisName}（设备号 {deviceId}）发送相对目标 " +
@@ -5379,16 +6331,41 @@ internal sealed class MultiMotorWorkbenchForm : Form
                     continue;
                 }
 
-                var stoppedFor = DateTimeOffset.Now - lastPositionChangeAt;
-                if (stoppedFor < DeviceInitializationStopDuration)
+                var sampledAt = DateTimeOffset.Now;
+                var stoppedFor = sampledAt - lastPositionChangeAt;
+                if (sampledAt - startedAt <
+                        DeviceInitializationMinimumDetectionDelay ||
+                    stoppedFor < DeviceInitializationPositionStableDuration)
+                {
+                    continue;
+                }
+
+                var directionalTorquePeak =
+                    GetRecentDirectionalTorquePeak(
+                        deviceId,
+                        movementDirection,
+                        targetStartFrame,
+                        sampledAt -
+                        DeviceInitializationTorqueLookback);
+                var hasTorqueEvidence =
+                    directionalTorquePeak >= torqueThreshold;
+                var positionFallbackReached =
+                    stoppedFor >=
+                    DeviceInitializationNoTorqueFallbackDuration;
+                if (!hasTorqueEvidence && !positionFallbackReached)
                 {
                     continue;
                 }
 
                 AddLog(
                     $"装置初始化：{axisName}在位置 {value} 连续 " +
-                    $"{DeviceInitializationStopDuration.TotalSeconds:0.#} 秒" +
-                    "无有效位移，判定已到机械限位或运动受阻，" +
+                    $"{stoppedFor.TotalMilliseconds:0} ms 无有效位移，" +
+                    $"最近 {DeviceInitializationTorqueLookback.TotalMilliseconds:0} ms " +
+                    $"同向力矩峰值 {directionalTorquePeak}（阈值 {torqueThreshold}），" +
+                    (hasTorqueEvidence
+                        ? "力矩和位置条件均满足，"
+                        : "力矩已被控制器快速降载，按位置稳定兜底，") +
+                    "判定已到机械限位或运动受阻，" +
                     "停止并释放后继续。");
                 if (IsRotatingArmSlot(deviceId))
                 {
@@ -5465,6 +6442,34 @@ internal sealed class MultiMotorWorkbenchForm : Form
         return TimeSpan.FromSeconds(Math.Clamp(seconds, 15.0, 600.0));
     }
 
+    private int GetRecentDirectionalTorquePeak(
+        int deviceId,
+        int movementDirection,
+        int firstFrameIndex,
+        DateTimeOffset notBefore)
+    {
+        var expectedTorqueId = checked(
+            MotorProtocol.TorqueFeedbackBaseId + (uint)deviceId);
+        var peak = 0;
+        foreach (var frame in FramesSince(firstFrameIndex))
+        {
+            if (frame.ReceivedAt < notBefore ||
+                frame.Id != expectedTorqueId ||
+                frame.Data.Length < 4)
+            {
+                continue;
+            }
+
+            var torque = BinaryPrimitives.ReadInt16LittleEndian(
+                frame.Data.AsSpan(2, 2));
+            peak = Math.Max(
+                peak,
+                movementDirection * torque);
+        }
+
+        return peak;
+    }
+
     private async Task StopAndReleaseAxisAsync(
         int deviceId,
         string axisName)
@@ -5499,7 +6504,7 @@ internal sealed class MultiMotorWorkbenchForm : Form
             // Give the controller time to process the release before the
             // next initialization axis is enabled.
             await Task.Delay(
-                PositionQueryRecoveryDelayMilliseconds,
+                DeviceInitializationReleaseSettleMilliseconds,
                 CancellationToken.None);
             AddLog($"{axisName}（设备号 {deviceId}）已释放。");
         }
@@ -5519,7 +6524,8 @@ internal sealed class MultiMotorWorkbenchForm : Form
         bool singlePass = false,
         uint? speedLimit = null,
         bool useTofPredictiveStop = true,
-        double? fixedTofStopDistanceMm = null)
+        double? fixedTofStopDistanceMm = null,
+        bool configureBeforeMove = true)
     {
         _ = wheelHundredths;
         var targetTravelMm = Math.Abs(targetDistanceCm) * 10.0;
@@ -5649,15 +6655,19 @@ internal sealed class MultiMotorWorkbenchForm : Form
                     Math.Max(1.0, attemptAcceleration / 10.0);
                 foreach (var deviceId in deviceIds)
                 {
-                    await SendAsync(
-                        MotorProtocol.BuildTorqueConfiguration(
-                            deviceId,
-                            (int)torqueLevel.Value,
-                            motorNumber: deviceId,
-                            directionBit.Checked),
-                        true,
-                        token);
-                    await Task.Delay(60, token);
+                    if (configureBeforeMove)
+                    {
+                        await SendAsync(
+                            MotorProtocol.BuildTorqueConfiguration(
+                                deviceId,
+                                (int)torqueLevel.Value,
+                                motorNumber: deviceId,
+                                directionBit.Checked),
+                            true,
+                            token);
+                        await Task.Delay(60, token);
+                    }
+
                     await SendAsync(
                         MotorProtocol.BuildSpeed(
                             attemptSpeed,
@@ -6105,7 +7115,9 @@ internal sealed class MultiMotorWorkbenchForm : Form
         ushort wheelHundredths,
         CancellationToken token,
         bool releaseWhenFinished = true,
-        int positionTolerance = PositionTolerance)
+        int positionTolerance = PositionTolerance,
+        bool recoverCommunicationError = false,
+        bool configureBeforeMove = true)
     {
         _ = wheelHundredths;
         var frontBackTofId = tofFrontBackDeviceId;
@@ -6162,36 +7174,161 @@ internal sealed class MultiMotorWorkbenchForm : Form
                 token,
                 recoverBlockedAxis: true)
             ?? throw new InvalidOperationException(
-                $"设备号 {deviceId} 清除滞留目标后仍无位置反馈，" +
-                "请复位电机控制板并重新初始化。");
-        await SendAsync(
-            MotorProtocol.BuildTorqueConfiguration(
+                $"设备号 {deviceId} 刷新固定电机后仍无位置反馈，" +
+                "请复位电机控制板。");
+        var operationStartFrame = FrameCount();
+        if (configureBeforeMove)
+        {
+            await SendAsync(
+                MotorProtocol.BuildTorqueConfiguration(
+                    deviceId,
+                    (int)torqueLevel.Value,
+                    motorNumber: deviceId,
+                    directionBit.Checked),
+                true,
+                token);
+            await Task.Delay(CommandGapMilliseconds, token);
+            await SendAsync(
+                MotorProtocol.BuildSpeed(
+                    speed,
+                    deviceId,
+                    ByteOrderMode.LittleEndian),
+                true,
+                token);
+            await SendAsync(
+                MotorProtocol.BuildAcceleration(
+                    acceleration,
+                    deviceId,
+                    ByteOrderMode.LittleEndian),
+                true,
+                token);
+            await SendAsync(
+                MotorProtocol.BuildEnable(deviceId, true),
+                true,
+                token);
+            await Task.Delay(CommandGapMilliseconds, token);
+        }
+        else
+        {
+            AddLog(
+                $"设备号 {deviceId} 复用快捷任务开始时已完成的" +
+                "使能和运动参数，避免重复发送 0x0316 初始化帧。");
+        }
+        for (var recoveryAttempt = 1;
+             configureBeforeMove &&
+             recoveryAttempt <= AxisConfigurationRecoveryAttempts;
+             recoveryAttempt++)
+        {
+            if (!TryGetAxisMotionError(
+                    deviceId,
+                    operationStartFrame,
+                    out var configurationError,
+                    out var configurationErrorDescription))
+            {
+                break;
+            }
+
+            if (configurationError !=
+                MotorProtocol.CommunicationInterruptedError)
+            {
+                throw new InvalidOperationException(
+                    $"设备号 {deviceId} 配置后返回电机错误 " +
+                    $"0x{configurationError:X4}：" +
+                    configurationErrorDescription);
+            }
+
+            AddLog(
+                $"设备号 {deviceId} 配置后返回 0x0108，" +
+                $"按已保存 SN 自动重新初始化后继续发送目标" +
+                $"（{recoveryAttempt}/{AxisConfigurationRecoveryAttempts}）。");
+            if (!await RecoverAxisCommunicationAsync(deviceId, token))
+            {
+                throw new InvalidOperationException(
+                    $"设备号 {deviceId} 在 0x0108 后自动重新初始化失败。");
+            }
+
+            await Task.Delay(
+                AxisEnableSettleMilliseconds,
+                token);
+            operationStartFrame = FrameCount();
+            await SendAsync(
+                MotorProtocol.BuildSpeed(
+                    speed,
+                    deviceId,
+                    ByteOrderMode.LittleEndian),
+                true,
+                token);
+            await SendAsync(
+                MotorProtocol.BuildAcceleration(
+                    acceleration,
+                    deviceId,
+                    ByteOrderMode.LittleEndian),
+                true,
+                token);
+            await SendAsync(
+                MotorProtocol.BuildEnable(deviceId, true),
+                true,
+                token);
+            await Task.Delay(
+                AxisEnableSettleMilliseconds,
+                token);
+        }
+        if (configureBeforeMove &&
+            TryGetAxisMotionError(
                 deviceId,
-                (int)torqueLevel.Value,
-                motorNumber: deviceId,
-                directionBit.Checked),
-            true,
-            token);
-        await Task.Delay(CommandGapMilliseconds, token);
-        await SendAsync(
-            MotorProtocol.BuildSpeed(
-                speed,
+                operationStartFrame,
+                out var remainingConfigurationError,
+                out var remainingConfigurationDescription))
+        {
+            throw new InvalidOperationException(
+                $"设备号 {deviceId} 连续 {AxisConfigurationRecoveryAttempts} " +
+                $"次重新初始化后仍返回电机错误 " +
+                $"0x{remainingConfigurationError:X4}：" +
+                remainingConfigurationDescription);
+        }
+        if (recoverCommunicationError &&
+            TryGetAxisMotionError(
                 deviceId,
-                ByteOrderMode.LittleEndian),
-            true,
-            token);
-        await SendAsync(
-            MotorProtocol.BuildAcceleration(
-                acceleration,
-                deviceId,
-                ByteOrderMode.LittleEndian),
-            true,
-            token);
-        await SendAsync(
-            MotorProtocol.BuildEnable(deviceId, true),
-            true,
-            token);
-        await Task.Delay(CommandGapMilliseconds, token);
+                operationStartFrame,
+                out var communicationError,
+                out var communicationDescription))
+        {
+            AddLog(
+                $"设备号 {deviceId} 返回电机错误 " +
+                $"0x{communicationError:X4}：{communicationDescription}，" +
+                "开始按已保存 SN 自动重新初始化。");
+            if (!await RecoverAxisCommunicationAsync(deviceId, token))
+            {
+                throw new InvalidOperationException(
+                    $"设备号 {deviceId} 电机通信中断，" +
+                    "自动重新初始化后仍未恢复。");
+            }
+
+            operationStartFrame = FrameCount();
+            await SendAsync(
+                MotorProtocol.BuildSpeed(
+                    speed,
+                    deviceId,
+                    ByteOrderMode.LittleEndian),
+                true,
+                token);
+            await SendAsync(
+                MotorProtocol.BuildAcceleration(
+                    acceleration,
+                    deviceId,
+                    ByteOrderMode.LittleEndian),
+                true,
+                token);
+            await SendAsync(
+                MotorProtocol.BuildEnable(deviceId, true),
+                true,
+                token);
+            await Task.Delay(CommandGapMilliseconds, token);
+        }
+        if (recoverCommunicationError)
+        {
+            ThrowIfAxisMotionError(deviceId, operationStartFrame);
+        }
 
         var speedMillimetersPerSecond = Math.Max(1.0, speed / 10.0);
         var accelerationMillimetersPerSecond2 = Math.Max(
@@ -6232,6 +7369,10 @@ internal sealed class MultiMotorWorkbenchForm : Form
             while (DateTimeOffset.Now - startedAt < timeout)
             {
                 token.ThrowIfCancellationRequested();
+                if (recoverCommunicationError)
+                {
+                    ThrowIfAxisMotionError(deviceId, operationStartFrame);
+                }
                 await Task.Delay(MotionPollMilliseconds, token);
                 var position = await QueryPositionAsync(deviceId, token);
                 if (position is int value)
@@ -6268,7 +7409,8 @@ internal sealed class MultiMotorWorkbenchForm : Form
                             AddLog(
                                 $"钩爪在位置 {value} 停止，目标 {targetTenths}；" +
                                 $"连续 {GripperPhysicalStopStableDuration.TotalMilliseconds:0} ms " +
-                                "无位移，按负载或机械限位处理，不等待运动超时。");
+                                "无位移，按负载、机械限位或运动受阻处理，" +
+                                "不等待运动超时。");
                             break;
                         }
                     }
@@ -6314,14 +7456,19 @@ internal sealed class MultiMotorWorkbenchForm : Form
         }
 
         await Task.Delay(CommandGapMilliseconds, token);
-        var finalPosition = await QueryPositionAsync(
+        var finalPosition = await VerifyAxisFeedbackAfterMotionAsync(
             deviceId,
-            token,
-            recoverBlockedAxis: true);
-        if (finalPosition is int finalValue)
+            targetStart,
+            positionTolerance,
+            token);
+        if (finalPosition is not int finalValue)
         {
-            lastPosition = finalValue;
+            throw new TimeoutException(
+                $"设备号 {deviceId} 动作完成后自动刷新固定电机，" +
+                "仍没有位置反馈。");
         }
+
+        lastPosition = finalValue;
 
         var finalTof = usesTofFeedback
             ? await GetFreshTofMeasurementAsync(
@@ -6335,6 +7482,17 @@ internal sealed class MultiMotorWorkbenchForm : Form
             ? Math.Abs(finalTof.DistanceMillimeters -
                        startMeasurement.DistanceMillimeters)
             : 0.0;
+        if (recoverCommunicationError &&
+            usesTofFeedback &&
+            finalTof is { Valid: true } &&
+            targetTravelMm >= 20.0 &&
+            measuredTravelMm < 5.0)
+        {
+            throw new InvalidOperationException(
+                $"设备号 {deviceId} 收到 {targetTravelMm:0.0} mm 运动目标，" +
+                $"但 TOF 实测位移仅 {measuredTravelMm:0.0} mm，" +
+                "已停止后续动作。请检查电机通信、机械负载和方向。");
+        }
         var positionTravel = Math.Abs(lastPosition - startPosition);
 
         targetAcknowledgement = FramesSince(targetStart).Any(frame =>
@@ -6405,6 +7563,182 @@ internal sealed class MultiMotorWorkbenchForm : Form
         return result;
     }
 
+    private bool TryGetAxisMotionError(
+        int deviceId,
+        int firstFrameIndex,
+        out ushort code,
+        out string description)
+    {
+        foreach (var frame in FramesSince(firstFrameIndex))
+        {
+            if (MotorProtocol.TryDecodeMotionError(
+                    frame,
+                    deviceId,
+                    out code,
+                    out description))
+            {
+                return true;
+            }
+        }
+
+        code = 0;
+        description = string.Empty;
+        return false;
+    }
+
+    private async Task<bool> RecoverAxisCommunicationAsync(
+        int deviceId,
+        CancellationToken token,
+        bool verifyPosition = true)
+    {
+        if (!serialNumberByRole.TryGetValue(
+                deviceId,
+                out var serialHex) ||
+            !TryReadDouble(wheelDiameterMm, out var wheelMm) ||
+            wheelMm is <= 0 or > 655.35)
+        {
+            AddLog(
+                $"设备号 {deviceId} 自动恢复失败：" +
+                "缺少已保存的 SN 或有效轮径。");
+            return false;
+        }
+
+        try
+        {
+            await SendAsync(
+                MotorProtocol.BuildTargetPosition(
+                    0,
+                    deviceId,
+                    MotorProtocol.RelativeTarget,
+                    ByteOrderMode.LittleEndian),
+                true,
+                token);
+            await SendAsync(
+                MotorProtocol.BuildEnable(deviceId, false),
+                true,
+                token);
+            await Task.Delay(
+                PositionQueryRecoveryDelayMilliseconds,
+                token);
+
+            var result = await BindMotorCoreAsync(
+                Convert.FromHexString(serialHex),
+                deviceId,
+                (int)torqueLevel.Value,
+                GetWheelDiameterMmForSlot(deviceId, wheelMm),
+                directionBit.Checked,
+                token);
+            if (!result.Seen)
+            {
+                AddLog(
+                    $"设备号 {deviceId} 自动初始化后仍未收到完整反馈。");
+                return false;
+            }
+
+            if (!verifyPosition)
+            {
+                AddLog(
+                    $"设备号 {deviceId} 已按 SN {serialHex} 自动重新初始化。");
+                return true;
+            }
+
+            var position = await QueryPositionAsync(
+                deviceId,
+                token,
+                recoverBlockedAxis: true);
+            if (position is null)
+            {
+                AddLog(
+                    $"设备号 {deviceId} 自动恢复后仍未收到完整反馈。");
+                return false;
+            }
+
+            UpdateDevicePosition(deviceId, position.Value);
+            AddLog(
+                $"设备号 {deviceId} 已按 SN {serialHex} 自动恢复，" +
+                $"当前位置 {position.Value}。");
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            AddLog(
+                $"设备号 {deviceId} 自动恢复失败：" +
+                exception.Message);
+            return false;
+        }
+    }
+
+    private void ThrowIfAxisMotionError(
+        int deviceId,
+        int firstFrameIndex)
+    {
+        foreach (var frame in FramesSince(firstFrameIndex))
+        {
+            if (!MotorProtocol.TryDecodeMotionError(
+                    frame,
+                    deviceId,
+                    out var code,
+                    out var description))
+            {
+                continue;
+            }
+
+            throw new InvalidOperationException(
+                $"设备号 {deviceId} 电机错误 0x{code:X4}：{description}" +
+                $"（CAN 0x{frame.Id:X3}，数据 " +
+                $"{Convert.ToHexString(frame.Data)}）。");
+        }
+    }
+
+    private async Task<int?> VerifyAxisFeedbackAfterMotionAsync(
+        int deviceId,
+        int firstFrameIndex,
+        int positionTolerance,
+        CancellationToken token)
+    {
+        var position = await QueryPositionOnceAsync(deviceId, token);
+        var remainingFrame = FramesSince(firstFrameIndex)
+            .LastOrDefault(frame =>
+                frame.Id == checked(0x0420u + (uint)deviceId) &&
+                frame.Data.Length >= 4);
+        int? remainingDisplacement = remainingFrame is null
+            ? null
+            : BinaryPrimitives.ReadInt32LittleEndian(
+                remainingFrame.Data.AsSpan(0, 4));
+        var hasResidualDisplacement =
+            remainingDisplacement is int remaining &&
+            Math.Abs(remaining) > Math.Max(positionTolerance, 10);
+        if (position is not null && !hasResidualDisplacement)
+        {
+            return position;
+        }
+
+        AddLog(
+            $"设备号 {deviceId} 动作完成检查异常：" +
+            (position is null ? "没有位置反馈" : "位置反馈正常") +
+            (remainingDisplacement is int lastRemaining
+                ? $"，残余距离 {lastRemaining}"
+                : string.Empty) +
+            "；直接重连 CANable2。");
+        if (await ReconnectCanForOperationAsync(token))
+        {
+            position = await QueryPositionOnceAsync(deviceId, token);
+        }
+        if (position is int refreshedPosition)
+        {
+            UpdateDevicePosition(deviceId, refreshedPosition);
+            AddLog(
+                $"设备号 {deviceId} 动作完成后的重连已恢复位置反馈，" +
+                $"当前位置 {refreshedPosition}。");
+        }
+
+        return position;
+    }
+
     private async Task<MoveResult> MoveByTofStopControlCoreAsync(
         int deviceId,
         double targetDistanceMm,
@@ -6437,7 +7771,7 @@ internal sealed class MultiMotorWorkbenchForm : Form
                 token,
                 recoverBlockedAxis: true)
             ?? throw new InvalidOperationException(
-                $"设备号 {deviceId} 清除滞留目标后仍无位置反馈，" +
+                $"设备号 {deviceId} 自动刷新固定电机后仍无位置反馈，" +
                 "请复位电机控制板并重新初始化。");
         await SendAsync(
             MotorProtocol.BuildTorqueConfiguration(
@@ -6764,7 +8098,7 @@ internal sealed class MultiMotorWorkbenchForm : Form
                 token,
                 recoverBlockedAxis: true)
             ?? throw new InvalidOperationException(
-                $"设备号 {deviceId} 清除滞留目标后仍无位置反馈，" +
+                $"设备号 {deviceId} 自动刷新固定电机后仍无位置反馈，" +
                 "请复位电机控制板并重新初始化。");
         await SendAsync(
             MotorProtocol.BuildTorqueConfiguration(
@@ -7187,7 +8521,10 @@ internal sealed class MultiMotorWorkbenchForm : Form
         uint speed,
         uint acceleration,
         ushort wheelHundredths,
-        CancellationToken token)
+        CancellationToken token,
+        bool releaseWhenFinished = true,
+        int positionTolerance = PositionTolerance,
+        bool configureBeforeMove = true)
     {
         var isAngleMode = IsRotatingArmSlot(deviceId);
         if (!isAngleMode)
@@ -7198,7 +8535,10 @@ internal sealed class MultiMotorWorkbenchForm : Form
                 speed,
                 acceleration,
                 wheelHundredths,
-                token);
+                token,
+                releaseWhenFinished,
+                positionTolerance,
+                configureBeforeMove: configureBeforeMove);
         }
 
         var ids = GetActiveDeviceIds();
@@ -7219,7 +8559,7 @@ internal sealed class MultiMotorWorkbenchForm : Form
         if (positionsBefore[deviceId] is not int startPosition)
         {
             throw new InvalidOperationException(
-                $"设备号 {deviceId} 清除滞留目标后仍无位置反馈，" +
+                $"设备号 {deviceId} 自动刷新固定电机后仍无位置反馈，" +
                 "请复位电机控制板并重新初始化。");
         }
 
@@ -7447,7 +8787,118 @@ internal sealed class MultiMotorWorkbenchForm : Form
                 token);
         }
 
-        return null;
+        var reconnectedPosition = await ReconnectCanAndQueryPositionAsync(
+            deviceId,
+            token);
+        if (reconnectedPosition is not null ||
+            axisRecoveryInProgress)
+        {
+            return reconnectedPosition;
+        }
+
+        axisRecoveryInProgress = true;
+        try
+        {
+            AddLog(
+                $"设备号 {deviceId} 串口重连后仍无位置反馈，" +
+                "按已保存 SN 自动重新初始化。");
+            if (!await RecoverAxisCommunicationAsync(
+                    deviceId,
+                    token,
+                    verifyPosition: false))
+            {
+                return null;
+            }
+
+            return await QueryPositionOnceAsync(deviceId, token);
+        }
+        finally
+        {
+            axisRecoveryInProgress = false;
+        }
+    }
+
+    private async Task<int?> ReconnectCanAndQueryPositionAsync(
+        int deviceId,
+        CancellationToken token)
+    {
+        if (axisReconnectInProgress)
+        {
+            return null;
+        }
+
+        axisReconnectInProgress = true;
+        try
+        {
+            AddLog(
+                $"设备号 {deviceId} 位置反馈异常，" +
+                "直接重连 CANable2。");
+            if (!await ReconnectCanForOperationAsync(token))
+            {
+                return null;
+            }
+
+            var position = await QueryPositionOnceAsync(
+                deviceId,
+                token);
+            if (position is int value)
+            {
+                AddLog(
+                    $"设备号 {deviceId} 重连后恢复位置反馈，" +
+                    $"当前位置 {value}。");
+            }
+
+            return position;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            AddLog(
+                $"设备号 {deviceId} 自动重连失败：" +
+                exception.Message);
+            return null;
+        }
+        finally
+        {
+            axisReconnectInProgress = false;
+        }
+    }
+
+    private async Task<bool> ReconnectCanForOperationAsync(
+        CancellationToken token)
+    {
+        if (portCombo.SelectedItem is not string port ||
+            bitrateCombo.SelectedItem is not CanBitrateOption bitrate)
+        {
+            AddLog("自动重连失败：当前串口或总线速率无效。");
+            return false;
+        }
+
+        try
+        {
+            workState.Text =
+                $"通信异常，正在重连 {port} · {bitrate.Name}…";
+            await transport.DisconnectAsync();
+            await transport.ConnectAsync(port, bitrate, token);
+            connectionState.Text = $"已连接 {port} · {bitrate.Name}";
+            connectionState.ForeColor = Theme.Positive;
+            AddLog($"CANable2 已直接重连：{port} · {bitrate.Name}。");
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            AddLog($"CANable2 自动重连失败：{exception.Message}");
+            connectionState.Text = "未连接";
+            connectionState.ForeColor = Theme.Muted;
+            return false;
+        }
     }
 
     private async Task<int?> QueryPositionWithRetryAsync(
@@ -7471,7 +8922,119 @@ internal sealed class MultiMotorWorkbenchForm : Form
             }
         }
 
-        return null;
+        return await ReconnectCanAndQueryPositionAsync(
+            deviceId,
+            token);
+    }
+
+    private async Task<IReadOnlyDictionary<int, int>>
+        RefreshFixedMotorFeedbackDuringOperationAsync(
+            CancellationToken token)
+    {
+        scanning = true;
+        try
+        {
+            workState.Text = "刷新固定电机：读取 SN 和位置反馈…";
+            var start = FrameCount();
+            await SendAsync(
+                MotorProtocol.BuildSnQuery(),
+                true,
+                token);
+            await Task.Delay(450, token);
+
+            var serialNumbers = FramesSince(start)
+                .Where(frame =>
+                    frame.Id == MotorProtocol.SnResponseId &&
+                    frame.Data.Length >= 7)
+                .Select(frame => frame.Data.AsSpan(0, 7).ToArray())
+                .Distinct(ByteArrayComparer.Instance)
+                .ToList();
+
+            for (var deviceId = ScanIdStart;
+                 deviceId <= ScanIdEnd;
+                 deviceId++)
+            {
+                if (ReadTofDeviceIds().Contains(deviceId))
+                {
+                    continue;
+                }
+
+                await SendAsync(
+                    MotorProtocol.BuildPositionQuery(deviceId),
+                    false,
+                    token);
+                await Task.Delay(80, token);
+            }
+
+            await Task.Delay(150, token);
+            var scanFrames = FramesSince(start);
+            var heartbeats = scanFrames
+                .Where(frame =>
+                    frame.Id is >= 0x0380 and < 0x0400)
+                .Select(frame =>
+                    checked((int)(frame.Id - 0x0380)))
+                .Distinct()
+                .ToHashSet();
+            var positions = new Dictionary<int, int>();
+            foreach (var frame in scanFrames.Where(frame =>
+                         frame.Id == MotorProtocol.QueryResponseId &&
+                         frame.Data.Length >= 6 &&
+                         frame.Data[1] ==
+                         MotorProtocol.QueryPositionCommand))
+            {
+                positions[frame.Data[0]] =
+                    BinaryPrimitives.ReadInt32LittleEndian(
+                        frame.Data.AsSpan(2, 4));
+            }
+
+            var recoveredMotors =
+                await RecoverMissingFixedMotorsAsync(
+                    serialNumbers,
+                    positions.Keys.ToHashSet(),
+                    token);
+            foreach (var (deviceId, result) in recoveredMotors)
+            {
+                if (result.Seen)
+                {
+                    heartbeats.Add(deviceId);
+                }
+
+                if (result.Position is int position)
+                {
+                    positions[deviceId] = position;
+                }
+            }
+
+            var deviceIds = heartbeats
+                .Concat(positions.Keys)
+                .Where(deviceId =>
+                    deviceId is >= ScanIdStart and <= ScanIdEnd)
+                .Distinct()
+                .OrderBy(deviceId => deviceId)
+                .ToList();
+            foreach (var deviceId in deviceIds)
+            {
+                AddDeviceItem(
+                    deviceId,
+                    heartbeats.Contains(deviceId),
+                    positions.TryGetValue(
+                        deviceId,
+                        out var position)
+                        ? position
+                        : null,
+                    ack: false);
+            }
+
+            initialized |= deviceIds.Count > 0;
+            AddLog(
+                $"固定电机刷新完成：{deviceIds.Count}/5 在线，" +
+                $"得到 {positions.Count} 个位置反馈。");
+            return positions;
+        }
+        finally
+        {
+            scanning = false;
+        }
     }
 
     private async Task<int?> QueryPositionOnceAsync(
@@ -7615,14 +9178,14 @@ internal sealed class MultiMotorWorkbenchForm : Form
             var measurement = await GetFreshTofMeasurementAsync(
                 tofFrontBackDeviceId,
                 token);
-            if (measurement is null || !measurement.Valid)
+            if (measurement is { Valid: true })
             {
-                throw new InvalidOperationException(
-                    $"TOF {tofFrontBackDeviceId} 没有有效的前后距离，" +
-                    "无法建立移动机械臂零点。");
+                tofOriginMm = measurement.DistanceMillimeters;
             }
-
-            tofOriginMm = measurement.DistanceMillimeters;
+            else
+            {
+                ClearMovingArmTofReference();
+            }
         }
 
         foreach (var deviceId in ids)
@@ -7650,7 +9213,9 @@ internal sealed class MultiMotorWorkbenchForm : Form
             ids.Contains(RightConveyorDeviceId) &&
             ids.Contains(LeftConveyorDeviceId);
         workState.Text =
-            "位置预置完成：移动机械臂已记录 TOF 起始距离并显示 0.00 cm；" +
+            (tofOriginMm is not null
+                ? "位置预置完成：移动机械臂已记录 TOF 起始距离并显示 0.00 cm；"
+                : "位置预置完成：各轴编码位置已设为 0；") +
             (initialPositionPreset
                 ? "所有初始轴位置已建立，可执行快捷任务。"
                 : "部分电机不在线，快捷任务暂不可用。");
@@ -8624,6 +10189,15 @@ internal sealed class MultiMotorWorkbenchForm : Form
     private static bool TryReadPositiveDouble(TextBox box, out double value)
     {
         return TryReadDouble(box, out value) && value > 0;
+    }
+
+    private static string NonBlankOrDefault(
+        string? value,
+        string fallback)
+    {
+        return string.IsNullOrWhiteSpace(value)
+            ? fallback
+            : value.Trim();
     }
 
     private int FrameCount()

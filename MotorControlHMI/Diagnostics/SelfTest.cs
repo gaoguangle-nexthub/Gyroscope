@@ -76,8 +76,8 @@ internal static class SelfTest
             failures);
 
         Expect(
-            GripperMotion.TargetPositionUnits(80.0) == 8000,
-            "钩爪 80 mm 行程换算",
+            GripperMotion.TargetPositionUnits(85.0) == 8500,
+            "钩爪 85 mm 行程换算",
             failures);
 
         Expect(
@@ -216,6 +216,39 @@ internal static class SelfTest
             MotorProtocol.TryDecodeMotorError(errorFrame, out var errorCode, out _) &&
             errorCode == 0x0104,
             "错误码解码",
+            failures);
+
+        var interruptedDeviceFrame = new CanFrame(
+            DateTimeOffset.Now,
+            0x0102,
+            false,
+            [0x08, 0x01]);
+        Expect(
+            MotorProtocol.TryDecodeMotionError(
+                interruptedDeviceFrame,
+                2,
+                out var interruptedCode,
+                out var interruptedDescription) &&
+            interruptedCode ==
+                MotorProtocol.CommunicationInterruptedError &&
+            interruptedDescription.Contains(
+                "通信中断",
+                StringComparison.Ordinal),
+            "设备号 2 的 0801 回包识别为电机通信中断",
+            failures);
+
+        var completionFrame = new CanFrame(
+            DateTimeOffset.Now,
+            0x0102,
+            false,
+            [0x34, 0x12]);
+        Expect(
+            !MotorProtocol.TryDecodeMotionError(
+                completionFrame,
+                2,
+                out _,
+                out _),
+            "设备号 2 的 3412 回包不按错误中止",
             failures);
 
         var normalized = MotorProtocol.NormalizeAngle(-0.1);

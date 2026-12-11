@@ -31,6 +31,8 @@ internal static class MotorProtocol
     public const byte AbsoluteTarget = 0x05;
     public const byte HomeTarget = 0x0A;
     public const byte PresetCurrentPosition = 0x0B;
+    public const ushort MotionCompleteNotice = 0x1234;
+    public const ushort CommunicationInterruptedError = 0x0108;
 
     private static readonly IReadOnlyDictionary<ushort, string> ErrorDescriptions =
         new Dictionary<ushort, string>
@@ -39,7 +41,7 @@ internal static class MotorProtocol
             [0x0104] = "堵转",
             [0x0105] = "超温",
             [0x0107] = "欠压",
-            [0x0108] = "电机与主控通信中断"
+            [CommunicationInterruptedError] = "电机与主控通信中断"
         };
 
     public static CanFrame BuildPositionQuery(int deviceId)
@@ -332,6 +334,24 @@ internal static class MotorProtocol
         code = little;
         description = "未知错误码";
         return true;
+    }
+
+    public static bool TryDecodeMotionError(
+        CanFrame frame,
+        int deviceId,
+        out ushort code,
+        out string description)
+    {
+        code = 0;
+        description = string.Empty;
+        if (deviceId is < 0 or > 255 ||
+            frame.Id != checked(0x0100u + (uint)deviceId) ||
+            !TryDecodeMotorError(frame, out code, out description))
+        {
+            return false;
+        }
+
+        return code != MotionCompleteNotice;
     }
 
     public static bool TryDecodeTorqueFeedback(
